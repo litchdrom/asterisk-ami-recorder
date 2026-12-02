@@ -156,6 +156,7 @@ chmod 750 /var/spool/asterisk/monitor
 | `recording.directory` | Asterisk monitor spool directory |
 | `recording.mode` | `split` (r/t files → stereo WAV) or `interleave` (`.raw` with `D` → stereo WAV) |
 | `recording.start_on` | `answered` (default) or `created` |
+| `recording.split_on_transfer` | `true` = every leg of a transferred call is recorded on its own |
 | `recording.stereo_order` | `rx_tx` → track 1 = what the described channel **hears**, track 2 = what it **says** |
 | `recording.keep_files` | **debug switch**: `true` keeps the WAV and the source files |
 | `mango.id_field` | `user_id` (subscriber id) or `member_id` (deprecated) |
@@ -326,6 +327,40 @@ If the described channel of such a call is the trunk leg itself
 (`detection.direction_rule: dial`), which decides from the role the channel
 had in the `Dial` event: source → `OUT`, destination → `IN`.
 
+### Legs: a transfer is a new record
+
+A call is not always one conversation. When the call is transferred, the
+bridge breaks and a new one is formed, and the recorder treats that as a
+**new leg**:
+
+```
+Bridge Link    ──► the recording starts
+Unlink         ──► StopMixMonitor, the file is flushed, the leg is uploaded
+Bridge Link    ──► a new bridge id: a transfer -> a new leg, a new recording
+Unlink         ──► the second leg is uploaded
+```
+
+Every leg gets its own recording, its own upload to MANGO and its own row in
+the calls table. The legs of one call share the Asterisk `linkedid`, so they
+can be found again:
+
+```sql
+SELECT `leg`, `started_at`, `stopped_at`, `duration_s`, `direction`,
+       `from_number`, `to_number`, `status`
+  FROM `asterisk`.`detectionm_calls`
+ WHERE `linkedid` = '1699999999.7'
+ ORDER BY `leg`;
+```
+
+The bridge is recognised by its `BridgeID` when the Asterisk version sends
+it, and otherwise by the peer channel with its uniqueid — so a transfer is
+detected on every version. The `Unlink` of the **old** bridge is ignored when
+a new one has already been formed, which is what happens in an attended
+transfer.
+
+`recording.split_on_transfer: false` turns it off: the recording then runs
+through the transfer and the call stays one record.
+
 ### Stereo tracks and `member_channel`
 
 `split` mode records two mono files (`r()` = received, `t()` = transmitted) and
@@ -371,9 +406,9 @@ With `calls.database: "audit"` the history goes to `audit`.`detectionm_calls`
 while the channels are still read from `asterisk`.`detectionm`.
 
 ```sql
-SELECT `id`, `started_at`, `stopped_at`, `duration_s`, `channel`, `crmid`,
-       `direction`, `direction_source`, `from_number`, `to_number`,
-       `status`, `mango_result`, `request_id`, `attempts`, `error`
+SELECT `id`, `started_at`, `stopped_at`, `duration_s`, `channel`, `linkedid`,
+       `leg`, `crmid`, `direction`, `direction_source`, `from_number`,
+       `to_number`, `status`, `mango_result`, `request_id`, `attempts`, `error`
   FROM `asterisk`.`detectionm_calls`
  ORDER BY `id` DESC LIMIT 50;
 ```
@@ -404,11 +439,12 @@ ls -l /var/spool/asterisk/monitor          # recordings appear here
 asterisk -rx "core show channels"
 ```
 
-One audit line per call:
+One audit line per leg:
 
 ```json
 {"ts":"2026-12-01T21:40:12+00:00","channel":"PJSIP/7001-00000002","peer":"PJSIP/trunk-00000001",
- "crmid":1234,"direction":"OUT","direction_source":"ami:dial:Begin","from":"7001","to":"375291234567",
+ "uniqueid":"1699999999.7","linkedid":"1699999999.7","leg":1,"crmid":1234,
+ "direction":"OUT","direction_source":"ami:dial:Begin","from":"7001","to":"375291234567",
  "start_utc":"2026-12-01T21:39:58+00:00","stop_utc":"2026-12-01T21:40:11+00:00","duration_s":13.0,
  "stereo":{"order":"rx_tx","employee_side":"tx","member_channel":-1},
  "upload":{"ok":true,"result":1000,"request_id":174249520,"http_status":200,"error":null}}

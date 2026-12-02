@@ -66,6 +66,38 @@ def _header(message, key: str, default: str = "") -> str:
     return str(value)
 
 
+def _header_any(message, *keys: str) -> str:
+    """The first header that is present.
+
+    Asterisk is not consistent in the case of its headers: the bridge state
+    arrives as "Bridgestate" or as "BridgeState", depending on the version.
+    """
+
+    for key in keys:
+        value = _header(message, key, "")
+        if value:
+            return value
+    return ""
+
+
+@dataclass
+class CallLeg:
+    """One bridged part of a call.
+
+    A transfer breaks the bridge and forms a new one: that is a new leg, a
+    new recording and a new record in the calls table.
+    """
+
+    index: int = 1
+    bridge_key: str = ""
+    peer: Optional[str] = None
+    started_at: Optional[datetime] = None
+    stopped_at: Optional[datetime] = None
+    files: Dict[str, str] = field(default_factory=dict)
+    wav_path: Optional[str] = None
+    recording: bool = False
+
+
 @dataclass
 class CallSession:
     """State of one detected call."""
@@ -78,6 +110,8 @@ class CallSession:
     uniqueid: str = ""
     account_code: str = ""
     context: str = ""
+    exten: str = ""
+    linkedid: str = ""
     peer: Optional[str] = None
     direction: Optional[str] = None
     direction_source: str = ""
@@ -96,6 +130,11 @@ class CallSession:
     # An internal call: it is detected, but it is not uploaded.
     skip: bool = False
     skip_reason: str = ""
+    # The number of the current leg and the bridge it belongs to.  A
+    # transfer starts a new leg.
+    leg: int = 1
+    bridge_key: str = ""
+    legs: List[CallLeg] = field(default_factory=list)
 
     @property
     def duration(self) -> Optional[float]:
@@ -249,6 +288,8 @@ class RecorderService:
             ("connected_line", "ConnectedLineNum"),
             ("caller_name", "CallerIDName"),
             ("context", "Context"),
+            ("exten", "Exten"),
+            ("linkedid", "Linkedid"),
         ):
             value = _header(message, header)
             if value:
@@ -276,6 +317,8 @@ class RecorderService:
             uniqueid=_header(message, "Uniqueid"),
             account_code=_header(message, "AccountCode"),
             context=_header(message, "Context"),
+            exten=_header(message, "Exten"),
+            linkedid=_header(message, "Linkedid"),
         )
         self.sessions[channel] = session
         self.log.info(
@@ -347,13 +390,95 @@ class RecorderService:
         channel2 = _header(message, "Channel2")
         if not channel1 or not channel2:
             return
-        for first, second in ((channel1, channel2), (channel2, channel1)):
+        uid1 = _header(message, "Uniqueid1")
+        uid2 = _header(message, "Uniqueid2")
+        bridge_id = _header(message, "BridgeID")
+        # Asterisk sends "Bridgestate", some versions "BridgeState"
+        state = _header_any(message, "Bridgestate", "BridgeState").lower()
+
+        for first, second, second_uid in (
+            (channel1, channel2, uid2),
+            (channel2, channel1, uid1),
+        ):
             session = self.sessions.get(first)
             if session is None:
                 continue
             if second and not session.peer:
                 session.peer = second
-            self._spawn(self._start_recording(session))
+            # The identity of the bridge: the BridgeID when the Asterisk
+            # version sends it, otherwise the peer with its uniqueid.
+            key = (
+                f"bridge:{bridge_id}"
+                if bridge_id
+                else f"peer:{second}:{second_uid}"
+            )
+            self._spawn(self._bridge_leg(session, second, key, state))
+
+    async def _bridge_leg(
+        self, session: CallSession, peer: str, key: str, state: str
+    ) -> None:
+        """One leg of the call: the time the channel is bridged.
+
+        A transfer breaks the bridge and forms a new one - that is a new
+        leg, a new recording and a new record.
+        """
+
+        if state == "link":
+            if (
+                self.cfg.recording.split_on_transfer
+                and session.bridge_key
+                and session.bridge_key != key
+            ):
+                # a transfer: the current leg ends, a new one begins
+                self.log.info(
+                    "transfer on %s: leg %d ends, leg %d begins",
+                    session.channel,
+                    session.leg,
+                    session.leg + 1,
+                )
+                await self._stop_recording(session)
+                session.stopped_at = session.stopped_at or _utcnow()
+                await self._finalize_leg(session)
+            session.bridge_key = key
+            await self._start_recording(session)
+            return
+
+        if state == "unlink":
+            if session.bridge_key and session.bridge_key != key:
+                # the bridge of an older leg - not ours
+                return
+            if not self.cfg.recording.split_on_transfer:
+                return
+            session.stopped_at = session.stopped_at or _utcnow()
+            await self._stop_recording(session)
+            await self._finalize_leg(session)
+            session.bridge_key = ""
+
+    async def _stop_recording(self, session: CallSession) -> None:
+        """Stop the MixMonitor of the current leg - it flushes the file."""
+
+        if not session.recording or self.manager is None:
+            return
+        session.recording = False
+        try:
+            response = await self.manager.send_action(
+                {
+                    "Action": "StopMixMonitor",
+                    "MixMonitorID": session.uniqueid,
+                }
+            )
+            if getattr(response, "success", False):
+                self.log.info("recording stopped on %s", session.channel)
+            else:
+                self.log.warning(
+                    "StopMixMonitor rejected on %s: %s",
+                    session.channel,
+                    _header(response, "Message") or response,
+                )
+        except Exception as exc:
+            self.log.error(
+                "StopMixMonitor failed on %s: %s", session.channel, exc
+            )
 
     def _on_hangup(self, message) -> None:
         channel = _header(message, "Channel")
@@ -375,7 +500,11 @@ class RecorderService:
             unique = uuid.uuid4().hex[:12]
         unique = unique[-12:]
         prefix = _SAFE_NAME.sub("", self.cfg.recording.filename_prefix) or "mango"
-        return f"{prefix}_{session.row.crmid}_{unique}"[:56]
+        base = f"{prefix}_{session.row.crmid}_{unique}"
+        if session.leg > 1:
+            # the second leg of a transferred call needs its own name
+            base = f"{base}_{session.leg}"
+        return base[:56]
 
     async def _start_recording(self, session: CallSession) -> None:
         """Attach a MixMonitor recorder to the running channel."""
@@ -430,6 +559,17 @@ class RecorderService:
     # -------------------------------------------------------------- finalize
 
     async def _finalize(self, session: CallSession) -> None:
+        """The channel is gone: stop the recorder and finish the leg."""
+
+        await self._stop_recording(session)
+        if not session.files and session.legs:
+            # every leg is already closed - there is nothing left to do
+            return
+        await self._finalize_leg(session)
+
+    async def _finalize_leg(self, session: CallSession) -> None:
+        """Finish the current leg: merge, upload, store and delete."""
+
         wav_path: Optional[Path] = None
         result: Optional[UploadResult] = None
         call_id: Optional[int] = None
@@ -515,6 +655,29 @@ class RecorderService:
         finally:
             self._cleanup(session, wav_path, keep_wav=keep_wav)
             self._audit(session, result, call_id)
+            self._close_leg(session)
+
+    def _close_leg(self, session: CallSession) -> None:
+        """The leg is done: remember it and get ready for the next one."""
+
+        session.legs.append(
+            CallLeg(
+                index=session.leg,
+                bridge_key=session.bridge_key,
+                peer=session.peer,
+                started_at=session.started_at,
+                stopped_at=session.stopped_at,
+                files=dict(session.files),
+                wav_path=session.wav_path,
+            )
+        )
+        session.leg += 1
+        session.bridge_key = ""
+        session.files = {}
+        session.wav_path = None
+        session.started_at = None
+        session.stopped_at = None
+        session.recording = False
 
     async def _wait_for_files(self, paths: List[Path]) -> bool:
         """Wait until every recording file exists and stopped growing."""
@@ -884,6 +1047,8 @@ class RecorderService:
             "channel": session.channel,
             "peer": session.peer,
             "uniqueid": session.uniqueid,
+            "linkedid": session.linkedid,
+            "leg": session.leg,
             "crmid": session.row.crmid,
             "member_id": getattr(session.row, "member_id", None),
             "direction": session.direction,

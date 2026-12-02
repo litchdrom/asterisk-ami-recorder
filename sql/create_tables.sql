@@ -42,7 +42,9 @@ CREATE TABLE IF NOT EXISTS `asterisk`.`detectionm` (
 CREATE TABLE IF NOT EXISTS `asterisk`.`detectionm_calls` (
   `id`               BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   `channel`          VARCHAR(255)    NOT NULL COMMENT 'the described channel',
-  `uniqueid`         VARCHAR(64)     NULL COMMENT 'Asterisk uniqueid of the call',
+  `uniqueid`         VARCHAR(64)     NULL COMMENT 'Asterisk uniqueid of the channel',
+  `linkedid`         VARCHAR(64)     NULL COMMENT 'Asterisk linkedid: every leg of a call shares it',
+  `leg`              INT             NOT NULL DEFAULT 1 COMMENT 'the leg of the call, a transfer starts a new one',
   `crmid`            INT             NOT NULL COMMENT 'from detectionm.crmid',
   `member_id`        INT             NULL,
   `direction`        VARCHAR(4)      NULL COMMENT 'IN | OUT',
@@ -66,6 +68,7 @@ CREATE TABLE IF NOT EXISTS `asterisk`.`detectionm_calls` (
   KEY `idx_status` (`status`),
   KEY `idx_started_at` (`started_at`),
   KEY `idx_uniqueid` (`uniqueid`),
+  KEY `idx_linkedid` (`linkedid`),
   KEY `idx_crmid` (`crmid`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 

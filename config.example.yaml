@@ -98,6 +98,10 @@ recording:
   keep_files: false                                # DEBUG: true keeps the wav + source files
   keep_failed_files: true                          # keep the wav when the upload failed (it is retried)
   wait_for_file_seconds: 30                        # how long to wait for Asterisk to flush the file
+  # A transfer breaks the bridge and forms a new one.  With this on, every
+  # leg of the call is recorded, uploaded and stored on its own; with it off
+  # the recording runs through the transfer.
+  split_on_transfer: true
   min_duration_seconds: 1.0                        # shorter calls are not uploaded
   filename_prefix: "mango"                         # -> mango_<crmid>_<uniqueid>.wav
   max_upload_bytes: 104857600                      # MANGO rejects more than 100 MB

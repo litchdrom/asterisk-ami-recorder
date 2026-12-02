@@ -188,6 +188,10 @@ class RecordingConfig:
     keep_failed_files: bool = True
     # Seconds to wait for Asterisk to flush the recording after hangup.
     wait_for_file_seconds: int = 30
+    # A transfer breaks the bridge and forms a new one.  With this on, every
+    # leg of the call is recorded, uploaded and stored on its own; with it off
+    # the recording runs through the transfer.
+    split_on_transfer: bool = True
     # Calls shorter than this are not uploaded (silence / failed dials).
     min_duration_seconds: float = 1.0
     filename_prefix: str = "mango"

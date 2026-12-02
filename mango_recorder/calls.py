@@ -145,14 +145,17 @@ class CallStore:
             row_id = self._run(
                 f"""
                 INSERT INTO {self._table}
-                  (`channel`, `uniqueid`, `crmid`, `member_id`, `direction`,
-                   `direction_source`, `from_number`, `to_number`, `started_at`,
-                   `stopped_at`, `duration_s`, `wav_file`, `status`, `payload`)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                  (`channel`, `uniqueid`, `linkedid`, `leg`, `crmid`, `member_id`,
+                   `direction`, `direction_source`, `from_number`, `to_number`,
+                   `started_at`, `stopped_at`, `duration_s`, `wav_file`, `status`,
+                   `payload`)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     session.channel,
                     session.uniqueid or None,
+                    getattr(session, "linkedid", "") or None,
+                    getattr(session, "leg", 1),
                     session.row.crmid,
                     getattr(session.row, "member_id", None),
                     meta.direction,

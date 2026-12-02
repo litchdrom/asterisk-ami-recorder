@@ -560,10 +560,10 @@ def test_calls_store() -> None:
     insert = [s for s in connection.statements if s[0].upper().startswith("INSERT")]
     assert len(insert) == 1
     assert "`asterisk`.`detectionm_calls`" in insert[0][0]
-    assert insert[0][1][2] == 11  # crmid
-    assert insert[0][1][12] == "pending"  # status
-    assert insert[0][1][11] == "mango_11_16999999997.wav"  # wav_file
-    assert insert[0][1][13] == json_body  # the exact signed body
+    assert insert[0][1][4] == 11  # crmid
+    assert insert[0][1][14] == "pending"  # status
+    assert insert[0][1][13] == "mango_11_16999999997.wav"  # wav_file
+    assert insert[0][1][15] == json_body  # the exact signed body
 
     store.finish(call_id, UploadResult(ok=True, result_code=1000, request_id=4242))
     update = [s for s in connection.statements if s[0].upper().startswith("UPDATE")]
@@ -1587,6 +1587,165 @@ def test_detection_table_extension_column() -> None:
     print("ok  detection table extension column")
 
 
+def test_transfer_makes_two_legs() -> None:
+    """A transfer breaks the bridge: every leg is recorded on its own."""
+
+    class FakeStore:
+        def __init__(self):
+            self.rows = []
+
+        def create(self, session, meta, json_body, wav_file, status="pending"):
+            self.rows.append(
+                (session.channel, meta.direction, status, session.leg, wav_file)
+            )
+            return len(self.rows)
+
+        def finish(self, *args, **kwargs):
+            pass
+
+        def pending(self, limit=20):
+            return []
+
+        def mark_failed(self, *args, **kwargs):
+            pass
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            cfg = _config(directory)
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [DetectionRow(channel="PJSIP/7001", crmid=11)]
+            store = FakeStore()
+            service.store = store  # type: ignore[assignment]
+
+            uploads = []
+
+            def fake_upload(path, meta=None, payload=None, json_body=None):
+                uploads.append((Path(path).name, json_body))
+                return UploadResult(ok=True, result_code=1000, request_id=1)
+
+            service.mango.upload = fake_upload  # type: ignore[assignment]
+
+            def write_files(action) -> None:
+                """The MixMonitor files of the leg that just started."""
+                options = action["Options"]
+                rx = options.split("r(")[1].split(")")[0]
+                tx = options.split("t(")[1].split(")")[0]
+                for name, values in ((rx, [1, 2, 3, 4]), (tx, [10, 20, 30, 40])):
+                    with wave.open(str(directory / name), "wb") as handle:
+                        handle.setnchannels(1)
+                        handle.setsampwidth(2)
+                        handle.setframerate(8000)
+                        handle.writeframes(
+                            b"".join(struct.pack("<h", value) for value in values)
+                        )
+
+            async def event(**fields) -> None:
+                await service.on_event(
+                    service.manager, Message({"Event": fields.pop("event"), **fields})
+                )
+                if service._tasks:
+                    await asyncio.gather(
+                        *list(service._tasks), return_exceptions=True
+                    )
+
+            # the call starts
+            await event(
+                event="Newchannel",
+                Channel="PJSIP/7001-00000001",
+                CallerIDNum="7001",
+                ConnectedLineNum="375291234567",
+                Uniqueid="1699999999.7",
+                Linkedid="1699999999.7",
+            )
+            await event(
+                event="Newstate", Channel="PJSIP/7001-00000001", ChannelState="4"
+            )
+            assert len(service.manager.actions) == 1
+            assert service.manager.actions[0]["Action"] == "MixMonitor"
+            write_files(service.manager.actions[0])
+            leg1_files = service.manager.actions[0]["Options"]
+
+            # the first bridge
+            await event(
+                event="Bridge",
+                Bridgestate="Link",
+                Channel1="PJSIP/7001-00000001",
+                Channel2="SIP/trunk-00000003",
+                Uniqueid2="1699999999.3",
+            )
+            # no new recording: the leg is already running
+            assert len(service.manager.actions) == 1, service.manager.actions
+
+            # the transfer: a new bridge with another peer
+            await event(
+                event="Bridge",
+                Bridgestate="Link",
+                Channel1="PJSIP/7001-00000001",
+                Channel2="SIP/other-00000004",
+                Uniqueid2="1699999999.4",
+            )
+
+            # the first leg is uploaded, the second one starts
+            assert len(uploads) == 1, uploads
+            # MixMonitor, StopMixMonitor, MixMonitor
+            assert len(service.manager.actions) == 3, service.manager.actions
+            assert service.manager.actions[1]["Action"] == "StopMixMonitor"
+            assert service.manager.actions[1]["MixMonitorID"] == "1699999999.7"
+            assert service.manager.actions[2]["Action"] == "MixMonitor"
+            assert "_2-rx.wav" in service.manager.actions[2]["Options"]
+            write_files(service.manager.actions[2])
+
+            # the old bridge ends: it belongs to the first leg, it is ignored
+            await event(
+                event="Bridge",
+                Bridgestate="Unlink",
+                Channel1="PJSIP/7001-00000001",
+                Channel2="SIP/trunk-00000003",
+                Uniqueid2="1699999999.3",
+            )
+            assert len(uploads) == 1, uploads
+
+            # the second bridge ends: the second leg is uploaded
+            await event(
+                event="Bridge",
+                Bridgestate="Unlink",
+                Channel1="PJSIP/7001-00000001",
+                Channel2="SIP/other-00000004",
+                Uniqueid2="1699999999.4",
+            )
+            assert len(uploads) == 2, uploads
+
+            # the channel is gone
+            await event(
+                event="Hangup", Channel="PJSIP/7001-00000001", Cause="0"
+            )
+            assert len(uploads) == 2, uploads
+
+            # one record per leg
+            assert len(store.rows) == 2, store.rows
+            assert store.rows[0][3] == 1, store.rows[0]
+            assert store.rows[1][3] == 2, store.rows[1]
+            assert store.rows[0][4] != store.rows[1][4], store.rows
+
+            # the audit log has one line per leg
+            lines = Path(cfg.audit_log).read_text(encoding="utf-8").strip().splitlines()
+            assert len(lines) == 2, lines
+            first = json.loads(lines[0])
+            second = json.loads(lines[1])
+            assert first["leg"] == 1, first
+            assert second["leg"] == 2, second
+            assert first["linkedid"] == "1699999999.7", first
+            assert second["linkedid"] == "1699999999.7", second
+
+            # the files of both legs are gone
+            assert not (directory / leg1_files.split("r(")[1].split(")")[0]).exists()
+
+    asyncio.run(scenario())
+    print("ok  transfer makes two legs")
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     test_raw_to_wav()
@@ -1600,6 +1759,7 @@ def main() -> int:
     test_direction_by_numbering_plan()
     test_peer_decision_table()
     test_internal_call_is_skipped()
+    test_transfer_makes_two_legs()
     test_mango_signature()
     test_multipart_signature_roundtrip()
     test_users_parsing()
