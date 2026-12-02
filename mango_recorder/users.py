@@ -274,7 +274,10 @@ def check_crmids(rows: Iterable[Any], users: Iterable[MangoUser]) -> List[CrmidC
         except (TypeError, ValueError):
             continue
 
-        extension = channel_extension(channel)
+        # The employee behind the channel.  The extension column wins over
+        # the number in the channel name: the peer 00607 belongs to 307.
+        extension = _as_text(getattr(row, "extension", "")) or channel_extension(channel)
+
         matched = by_id.get(crmid)
 
         candidates = by_extension.get(extension, [])

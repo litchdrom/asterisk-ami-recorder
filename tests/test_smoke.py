@@ -1405,6 +1405,188 @@ def test_internal_call_is_skipped() -> None:
     print("ok  internal call is skipped")
 
 
+def test_extension_column() -> None:
+    """The extension column: the peer 00607 belongs to the employee 307."""
+
+    from mango_recorder.users import MangoUser, check_crmids
+
+    rows = [DetectionRow(channel="SIP/00607", crmid=300052407, extension="307")]
+    users = [MangoUser(extension="307", user_id=300052407, name="Ivan")]
+
+    checks = check_crmids(rows, users)
+    assert checks[0].extension == "307", checks[0].extension
+    assert checks[0].ok is True
+    assert checks[0].matched is not None
+    assert checks[0].matched.name == "Ivan"
+
+    # without the column the number of the channel is used
+    rows = [DetectionRow(channel="SIP/307", crmid=300052407)]
+    checks = check_crmids(rows, users)
+    assert checks[0].extension == "307", checks[0].extension
+    assert checks[0].ok is True
+
+    # a wrong crmid with a known extension -> the fix is suggested
+    rows = [DetectionRow(channel="SIP/00607", crmid=999999, extension="307")]
+    checks = check_crmids(rows, users)
+    assert checks[0].ok is False
+    assert checks[0].suggested is not None
+    assert checks[0].suggested.user_id == 300052407
+    print("ok  extension column")
+
+
+def test_direction_from_the_table() -> None:
+    """With the extension column the detection table decides the direction."""
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _config(Path(tmp))
+            cfg.detection.peer_outbound_digit_lengths = (7, 10)
+            cfg.detection.peer_internal_digit_lengths = (3, 4)
+
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [
+                DetectionRow(channel="SIP/00607", crmid=22, extension="307"),
+                DetectionRow(channel="SIP/isp0", crmid=33),
+                DetectionRow(channel="SIP/307", crmid=11, extension="307"),
+            ]
+            # the table has the extension column: it decides
+            service.table.columns = {"extension": "extension"}
+
+            async def new_channel(channel: str, uniqueid: str, caller: str) -> None:
+                await service.on_event(
+                    service.manager,
+                    Message(
+                        {
+                            "Event": "Newchannel",
+                            "Channel": channel,
+                            "CallerIDNum": caller,
+                            "Uniqueid": uniqueid,
+                        }
+                    ),
+                )
+
+            async def dial(source: str, destination: str, connected: str) -> None:
+                await service.on_event(
+                    service.manager,
+                    Message(
+                        {
+                            "Event": "Dial",
+                            "Source": source,
+                            "Destination": destination,
+                            "CallerIDNum": "307",
+                            "ConnectedLineNum": connected,
+                            "SubEvent": "Begin",
+                        }
+                    ),
+                )
+
+            # the peer 00607 belongs to 307: the dialled number decides
+            await new_channel("SIP/00607-00000001", "1699999999.1", "307")
+            await new_channel("SIP/3752912345-00000002", "1699999999.2", "307")
+            await dial("SIP/00607-00000001", "SIP/3752912345-00000002", "3752912345")
+
+            session = service.sessions["SIP/00607-00000001"]
+            direction, source = service._resolve_direction(session)
+            assert direction == "OUT", (direction, source)
+            assert source == "ami:origin:peer:outbound", source
+
+            # the trunk has no employee behind it: IN
+            service.sessions.clear()
+            service.dial_edges.clear()
+            await new_channel("SIP/isp0-00000003", "1699999999.3", "375298765432")
+            await new_channel("SIP/307-00000004", "1699999999.4", "375298765432")
+            await dial("SIP/isp0-00000003", "SIP/307-00000004", "307")
+
+            session = service.sessions["SIP/isp0-00000003"]
+            direction, source = service._resolve_direction(session)
+            assert direction == "IN", (direction, source)
+            assert source == "ami:origin:network", source
+
+            # the extension 307: OUT
+            service.sessions.clear()
+            service.dial_edges.clear()
+            await new_channel("SIP/307-00000005", "1699999999.5", "307")
+            await new_channel("SIP/00607-00000006", "1699999999.6", "307")
+            await dial("SIP/307-00000005", "SIP/00607-00000006", "00607")
+
+            session = service.sessions["SIP/307-00000005"]
+            direction, source = service._resolve_direction(session)
+            assert direction == "OUT", (direction, source)
+            assert source == "ami:origin:internal", source
+
+    asyncio.run(scenario())
+    print("ok  direction from the table")
+
+
+def test_detection_table_extension_column() -> None:
+    """The extension column is auto detected and read."""
+
+    from mango_recorder.detection import DetectionTable
+
+    cfg = _config(Path("."))
+    cfg.mysql.database = "asterisk"
+    cfg.mysql.table = "detectionm"
+
+    class ColumnCursor(FakeCursor):
+        def execute(self, sql, args=()):
+            self.connection.statements.append((" ".join(sql.split()), args))
+            if "information_schema" in sql:
+                self.connection.result = [
+                    {"COLUMN_NAME": "channel"},
+                    {"COLUMN_NAME": "crmid"},
+                    {"COLUMN_NAME": "extension"},
+                    {"COLUMN_NAME": "direction"},
+                ]
+            else:
+                self.connection.result = self.connection.rows
+            self.connection.lastrowid = 0
+
+    class ColumnConnection(FakeConnection):
+        def cursor(self):
+            return ColumnCursor(self)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    connection = ColumnConnection(
+        rows=[
+            {
+                "channel": "SIP/00607",
+                "crmid": 300052407,
+                "extension": "307",
+                "direction": None,
+            },
+            {
+                "channel": "SIP/isp0",
+                "crmid": 300052408,
+                "extension": None,
+                "direction": None,
+            },
+        ]
+    )
+
+    table = DetectionTable(cfg, LOG)
+    table._connect = lambda: connection  # type: ignore[assignment]
+
+    assert table.reload() == 2
+    assert table.columns.get("extension") == "extension"
+    assert table.columns.get("direction") == "direction"
+
+    rows = {row.channel: row for row in table.rows}
+    assert rows["SIP/00607"].extension == "307", rows["SIP/00607"]
+    assert rows["SIP/00607"].crmid == 300052407
+    assert rows["SIP/isp0"].extension is None
+
+    # the column is part of the query
+    selects = [s[0] for s in connection.statements if s[0].upper().startswith("SELECT")]
+    assert any("`extension`" in statement for statement in selects), selects
+    print("ok  detection table extension column")
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     test_raw_to_wav()
@@ -1426,6 +1608,9 @@ def main() -> int:
     test_env_parsing()
     test_env_file_does_not_override()
     test_config_reads_the_env_file()
+    test_extension_column()
+    test_detection_table_extension_column()
+    test_direction_from_the_table()
     test_calls_store()
     test_calls_table_schema()
     test_service_flow()

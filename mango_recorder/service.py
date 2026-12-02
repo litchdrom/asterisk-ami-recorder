@@ -665,6 +665,19 @@ class RecorderService:
 
         detection = self.cfg.detection
         number = channel_number(origin)
+
+        # The detection table knows best: a row with an extension that is not
+        # the number of the channel is a peer (00607 belongs to 307), a row
+        # without an extension is a trunk.
+        row = self.table.match(origin)
+        if row is not None and "extension" in self.table.columns:
+            extension = (getattr(row, "extension", "") or "").strip()
+            if not extension:
+                return "network"
+            if number is None or number == extension:
+                return "extension"
+            return "peer"
+
         extension_ranges = parse_number_ranges(detection.extension_number_ranges)
         peer_ranges = parse_number_ranges(detection.peer_number_ranges)
 

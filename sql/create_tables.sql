@@ -19,6 +19,8 @@ CREATE TABLE IF NOT EXISTS `asterisk`.`detectionm` (
   `id`        BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   `channel`   VARCHAR(191)     NOT NULL
     COMMENT 'channel or pattern: PJSIP/7001, Local/8001@detection, PJSIP/trunk-*',
+  `extension` VARCHAR(64)      NULL
+    COMMENT 'optional: the extension of the employee behind the channel (the peer 00607 belongs to 307)',
   `crmid`     INT              NOT NULL
     COMMENT 'MANGO OFFICE user_id (subscriber id) of this channel',
   `direction` ENUM('IN','OUT') NULL
@@ -28,7 +30,8 @@ CREATE TABLE IF NOT EXISTS `asterisk`.`detectionm` (
   `enabled`   TINYINT(1)       NOT NULL DEFAULT 1,
   PRIMARY KEY (`id`),
   UNIQUE KEY `uq_channel` (`channel`),
-  KEY `idx_crmid` (`crmid`)
+  KEY `idx_crmid` (`crmid`),
+  KEY `idx_extension` (`extension`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- ---------------------------------------------------------------------
@@ -77,9 +80,16 @@ FLUSH PRIVILEGES;
 -- ---------------------------------------------------------------------
 -- 4. sample data + the queries you will actually use
 -- ---------------------------------------------------------------------
-INSERT INTO `asterisk`.`detectionm` (`channel`, `crmid`) VALUES
-  ('PJSIP/7001',           10090397),
-  ('Local/8001@detection', 10090398);
+-- the channels that must be recorded
+--   channel    the channel or a pattern of it
+--   extension  the extension of the employee behind the channel; it is not
+--              always the number in the channel name (the peer 00607
+--              belongs to the employee 307)
+--   crmid      the MANGO OFFICE user_id of that employee
+INSERT INTO `asterisk`.`detectionm` (`channel`, `extension`, `crmid`) VALUES
+  ('PJSIP/7001',           '7001',     10090397),
+  ('Local/8001@detection', '8001',     10090398),
+  ('SIP/00607',           '307',      10090399);
 
 -- what was recorded, and did MANGO accept it?
 SELECT `id`, `started_at`, `stopped_at`, `duration_s`, `channel`, `crmid`,

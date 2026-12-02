@@ -35,10 +35,19 @@ mysql:
 detection:
   channel_column: "channel"
   crmid_column: "crmid"
-  # Empty = auto detected in information_schema (direction/member_id/enabled).
+  # Empty = auto detected in information_schema
+  # (direction/member_id/enabled/extension).
   direction_column: ""
   member_id_column: ""
   enabled_column: ""
+  # The extension of the employee behind the channel.  It is not always the
+  # number in the channel name: the peer 00607 belongs to the extension 307.
+  # With this column the table decides what a channel is:
+  #   extension == the number of the channel -> an extension   -> OUT
+  #   extension set but different             -> a peer        -> the
+  #                                                dialled number decides
+  #   extension empty                         -> a trunk       -> IN
+  extension_column: ""
   match_mode: "auto"                               # auto | exact | base | glob
   reload_interval: 60                              # seconds between table reloads
   default_direction: "OUT"                         # used when the AMI events are ambiguous

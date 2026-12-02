@@ -106,6 +106,9 @@ class DetectionRow:
     direction: Optional[str] = None
     member_id: Optional[int] = None
     enabled: bool = True
+    # The extension of the employee behind the channel.  It is not always
+    # the number in the channel name: the peer 00607 belongs to 307.
+    extension: Optional[str] = None
 
 
 class DetectionTable:
@@ -165,6 +168,10 @@ class DetectionTable:
                 self.cfg.detection.enabled_column,
                 self.cfg.detection.enabled_candidates,
             ),
+            "extension": (
+                self.cfg.detection.extension_column,
+                self.cfg.detection.extension_candidates,
+            ),
         }
         for logical, (explicit, candidates) in wanted.items():
             if explicit:
@@ -197,7 +204,7 @@ class DetectionTable:
                 self.columns = self._detect_columns(cursor)
 
                 select = [f"`{channel_col}`", f"`{crmid_col}`"]
-                for logical in ("direction", "member_id", "enabled"):
+                for logical in ("direction", "member_id", "enabled", "extension"):
                     column = self.columns.get(logical)
                     if column:
                         select.append(f"`{column}`")
@@ -247,6 +254,11 @@ class DetectionTable:
                     "disabled",
                 )
 
+            extension = None
+            raw_extension = record.get(self.columns.get("extension", ""))
+            if raw_extension is not None:
+                extension = str(raw_extension).strip() or None
+
             rows.append(
                 DetectionRow(
                     channel=str(channel).strip(),
@@ -254,6 +266,7 @@ class DetectionTable:
                     direction=direction,
                     member_id=member_id,
                     enabled=enabled,
+                    extension=extension,
                 )
             )
 

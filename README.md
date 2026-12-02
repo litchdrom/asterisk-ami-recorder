@@ -144,6 +144,7 @@ chmod 750 /var/spool/asterisk/monitor
 | `calls.database` / `calls.table` | the schema and the name of the calls table; an empty `calls.database` puts it in the schema of the detection table |
 | `detection.channel_column` / `crmid_column` | `channel` / `crmid` |
 | `detection.direction_column`, `member_id_column`, `enabled_column` | left empty → auto-detected in `information_schema` |
+| `detection.extension_column` | the extension of the employee behind the channel — left empty → auto-detected in `information_schema` |
 | `detection.match_mode` | `auto` = exact, then base name (`PJSIP/7001` matches `PJSIP/7001-00000001`), then glob (`PJSIP/7001*`) |
 | `detection.default_direction` | fallback when the AMI events do not reveal the direction |
 | `detection.network_channel_patterns` | the channel names that belong to the network (the trunks) |
@@ -161,6 +162,38 @@ chmod 750 /var/spool/asterisk/monitor
 | `mango.employee_side` | which track holds the employee: `tx` (it speaks) or `rx` (it hears) |
 | `mango.member_channel` | `auto` (derived from `employee_side`), or `1` / `-1` |
 | `mango.diarization` | `false` for a stereo file, `true` for a single channel file |
+
+### The detection table
+
+`asterisk`.`detectionm` says which channels are recorded and who they belong
+to. The `extension` column is optional and auto-detected — it is the
+**extension of the employee behind the channel**, which is not always the
+number in the channel name:
+
+| channel | extension | crmid | |
+|---|---|---|---|
+| `SIP/307` | `307` | 300052407 | the extension itself |
+| `SIP/00607` | `307` | 300052407 | the peer 00607 belongs to 307 |
+| `SIP/isp0` | — | 300052407 | a trunk, no employee behind it |
+
+The three values together are all the recorder needs: `00607`, `307`,
+`300052407` — the number, the extension, the MANGO user id.
+
+With the `extension` column present, **the table decides** what a channel is:
+
+| Row | The channel is | Direction |
+|---|---|---|
+| `extension` = the number of the channel | an extension | `OUT` — the employee called |
+| `extension` is set but different | a **peer** | the dialled number decides |
+| `extension` is empty | a trunk | `IN` — the call came from the network |
+
+Without the column the numbering plan (`extension_number_ranges`,
+`peer_number_ranges`) and then the channel names and the contexts decide, as
+before.
+
+The column also fixes the MANGO lookup: `--check-crmid` finds the employee of
+`SIP/00607` by the extension `307`, so the row is checked against the right
+user id instead of being reported as unknown.
 
 ### Direction, `from` and `to`
 
@@ -459,7 +492,9 @@ The status of a row is:
 
 The extension of a channel is taken from its name: `PJSIP/7001-00000001` →
 `7001`, `Local/8001@detection` → `8001`. A `wrong` row is matched by that
-extension, so a `Local/` channel of an employee is checked as well.
+extension, so a `Local/` channel of an employee is checked as well. With the
+`extension` column of the detection table the extension of the row is used
+instead, so the peer `SIP/00607` is checked against the employee 307.
 
 ## 6. MANGO OFFICE: authentication and limits
 

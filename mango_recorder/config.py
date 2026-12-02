@@ -103,6 +103,10 @@ class DetectionConfig:
     direction_column: str = ""
     member_id_column: str = ""
     enabled_column: str = ""
+    # The extension of the employee behind the channel.  A row
+    # (00607, 307, 300052407) says: this channel is the peer 00607, it
+    # belongs to extension 307, and 307 is the MANGO user 300052407.
+    extension_column: str = ""
     direction_candidates: tuple = ("direction", "dir", "call_direction", "type", "kind")
     member_id_candidates: tuple = (
         "member_id",
@@ -112,6 +116,12 @@ class DetectionConfig:
         "user_id",
     )
     enabled_candidates: tuple = ("enabled", "active", "is_active", "enable")
+    extension_candidates: tuple = (
+        "extension",
+        "exten",
+        "internal_extension",
+        "employee_extension",
+    )
     # "auto" tries exact match, then base-name match, then glob match.
     match_mode: str = "auto"
     # Seconds between two reloads of the detection table.
