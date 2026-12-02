@@ -170,6 +170,9 @@ class MangoConfig:
     """MANGO OFFICE offline recognition endpoint (3.10.1)."""
 
     url: str = "https://app.mango-office.ru/vpbx/offline_record/recognize"
+    # The staff list endpoint (MANGO OFFICE API 3.7.1).  Empty = derived from
+    # the url above, so both always point at the same installation.
+    users_url: str = ""
     # «Уникальный код вашей АТС» - sent as vpbx_api_key.
     api_key: str = ""
     # «Ключ для создания подписи» - never sent, it only signs the request:
@@ -219,7 +222,7 @@ class AppConfig:
     calls: CallsConfig = field(default_factory=CallsConfig)
     log_level: str = "INFO"
     log_file: str = ""
-    audit_log: str = "/var/log/asterisk-mango-recorder/audit.jsonl"
+    audit_log: str = "/var/log/asterisk-ami-recorder/audit.jsonl"
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> "AppConfig":
@@ -246,7 +249,7 @@ class AppConfig:
             log_level=raw.get("log_level", "INFO"),
             log_file=raw.get("log_file", ""),
             audit_log=raw.get(
-                "audit_log", "/var/log/asterisk-mango-recorder/audit.jsonl"
+                "audit_log", "/var/log/asterisk-ami-recorder/audit.jsonl"
             ),
         )
         cfg.validate()

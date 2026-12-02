@@ -44,6 +44,11 @@ RESULT_MESSAGES: Dict[int, str] = {
 }
 
 
+class MangoApiError(RuntimeError):
+    """The MANGO API refused the request."""
+
+
+
 @dataclass
 class CallMeta:
     """Everything MANGO needs to know about the call."""
@@ -123,6 +128,69 @@ class MangoClient:
             return self.cfg.sign
         raw = f"{self.cfg.api_key}{json_body}{self.cfg.api_salt}".encode("utf-8")
         return hashlib.sha256(raw).hexdigest()
+
+    @property
+    def users_url(self) -> str:
+        """The staff list endpoint (MANGO OFFICE API, section 3.7.1).
+
+        It is derived from the recognition url so that both endpoints always
+        point at the same installation, but it can be set explicitly.
+        """
+
+        if self.cfg.users_url:
+            return self.cfg.users_url
+        marker = "/vpbx/"
+        index = self.cfg.url.find(marker)
+        if index >= 0:
+            return self.cfg.url[: index + len(marker)] + "config/users/request"
+        return self.cfg.url.rsplit("/", 1)[0] + "/config/users/request"
+
+    def post_signed(self, url: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """POST a signed JSON body to a VPBX endpoint (without a file).
+
+        The body is serialised once, so the bytes that are hashed are exactly
+        the bytes that are sent and the signature always matches.
+        """
+
+        json_body = self.serialize(payload)
+        data = {
+            "vpbx_api_key": self.cfg.api_key,
+            "sign": self.sign(json_body),
+            "json": json_body,
+        }
+        try:
+            response = self.session.post(
+                url,
+                data=data,
+                timeout=self.cfg.timeout,
+                verify=self.cfg.verify_tls,
+            )
+        except requests.RequestException as exc:
+            raise MangoApiError(f"transport error: {exc}") from exc
+        return self._json_body(response, url)
+
+    def _json_body(self, response: "requests.Response", url: str) -> Dict[str, Any]:
+        try:
+            body = response.json()
+        except ValueError:
+            body = {"body": response.text[:500]}
+        if not isinstance(body, dict):
+            body = {"body": body}
+
+        raw_code = body.get("result")
+        try:
+            code = int(raw_code)
+        except (TypeError, ValueError):
+            code = None
+
+        if not response.ok:
+            reason = RESULT_MESSAGES.get(code, f"HTTP {response.status_code}")
+            raise MangoApiError(f"{reason} ({url})")
+        if code is not None and code != 1000:
+            raise MangoApiError(
+                f"{RESULT_MESSAGES.get(code, f'unexpected result {raw_code!r}')} ({url})"
+            )
+        return body
 
     def upload(
         self,

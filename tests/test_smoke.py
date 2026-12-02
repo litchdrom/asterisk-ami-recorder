@@ -706,6 +706,172 @@ def test_multipart_signature_roundtrip() -> None:
     print("ok  multipart signature roundtrip")
 
 
+def test_users_parsing() -> None:
+    """The staff list answer of MANGO OFFICE (API 3.7.1)."""
+
+    from mango_recorder.users import parse_users
+
+    body = {
+        "users": {
+            "111": {
+                "general": {
+                    "name": "Ivan",
+                    "email": "john@mango-office.com",
+                    "department": "IT",
+                    "position": "lead developer",
+                    "user_id": 300052407,
+                    "sips": ["sip:ivan@apidomain.mangosip.ru"],
+                },
+                "telephony": {
+                    "extension": "1234",
+                    "outgoingline": "749512345678",
+                    "numbers": [
+                        {
+                            "number": "sip:ivan@apidomain.mangosip.ru",
+                            "protocol": "sip",
+                            "order": "0",
+                            "wait_sec": "12",
+                            "status": "on",
+                        }
+                    ],
+                },
+            },
+            "222": {
+                "general": {"name": "Pavel", "user_id": 300052408},
+                "telephony": {"extension": "307"},
+            },
+        }
+    }
+
+    users = parse_users(body)
+    assert len(users) == 2
+
+    ivan = [user for user in users if user.extension == "1234"][0]
+    assert ivan.user_id == 300052407
+    assert ivan.name == "Ivan"
+    assert ivan.email == "john@mango-office.com"
+    assert ivan.sips == ["sip:ivan@apidomain.mangosip.ru"]
+
+    pavel = [user for user in users if user.extension == "307"][0]
+    assert pavel.user_id == 300052408
+
+    # a list shaped answer, and an employee without a general part
+    listed = parse_users(
+        {"users": [{"general": {"user_id": 7}, "telephony": {"extension": "9"}}]}
+    )
+    assert len(listed) == 1 and listed[0].user_id == 7
+    assert parse_users({"users": {"1": {"telephony": {"extension": "5"}}}})[0].user_id is None
+    assert parse_users({}) == []
+    print("ok  users parsing")
+
+
+def test_users_endpoint_signature() -> None:
+    """The staff list request must be signed like every other request."""
+
+    import hashlib
+    import threading
+    import urllib.parse
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from mango_recorder.mango_api import MangoClient
+    from mango_recorder.users import fetch_users
+
+    captured = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802 - http.server API
+            length = int(self.headers["Content-Length"])
+            captured["path"] = self.path
+            captured["body"] = self.rfile.read(length).decode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(
+                b'{"users":{"1":{"general":{"name":"Ivan","user_id":300052407},'
+                b'"telephony":{"extension":"1234"}}}}'
+            )
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+
+    cfg = _config(Path("."))
+    cfg.mango.url = f"http://127.0.0.1:{port}/vpbx/offline_record/recognize"
+    cfg.mango.api_key = "KEY"
+    cfg.mango.api_salt = "SALT"
+    client = MangoClient(cfg.mango, LOG)
+
+    try:
+        # the staff list endpoint is derived from the recognition url
+        assert client.users_url == (
+            f"http://127.0.0.1:{port}/vpbx/config/users/request"
+        ), client.users_url
+        users = fetch_users(client)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert captured["path"] == "/vpbx/config/users/request"
+
+    fields = dict(urllib.parse.parse_qsl(captured["body"]))
+    assert fields["vpbx_api_key"] == "KEY"
+    assert json.loads(fields["json"])["ext_fields"] == [
+        "general.user_id",
+        "general.sips",
+        "groups",
+    ]
+
+    expected = hashlib.sha256(
+        ("KEY" + fields["json"] + "SALT").encode("utf-8")
+    ).hexdigest()
+    assert fields["sign"] == expected
+
+    assert len(users) == 1
+    assert users[0].extension == "1234"
+    assert users[0].user_id == 300052407
+    print("ok  users endpoint signature")
+
+
+def test_crmid_check() -> None:
+    """The crmid column of the detection table against the MANGO ids."""
+
+    from mango_recorder.users import (
+        MangoUser,
+        check_crmids,
+        format_crmid_report,
+        format_crmid_sql,
+    )
+
+    users = [
+        MangoUser(extension="7001", user_id=300052407, name="Ivan"),
+        MangoUser(extension="8001", user_id=300052408, name="Pavel"),
+    ]
+    rows = [
+        DetectionRow(channel="PJSIP/7001", crmid=300052407),  # ok
+        DetectionRow(channel="PJSIP/8001", crmid=999999),  # known extension, wrong id
+        DetectionRow(channel="PJSIP/trunk-1", crmid=12345),  # unknown to MANGO
+    ]
+
+    checks = check_crmids(rows, users)
+    assert [check.status for check in checks] == ["ok", "wrong", "unknown"]
+    assert checks[1].suggested.user_id == 300052408
+    assert checks[2].suggested is None
+
+    report = format_crmid_report(checks)
+    assert "1/3 crmid value(s) are known to MANGO." in report, report
+
+    sql = format_crmid_sql(checks, "`asterisk`.`detectionm`", "crmid", "channel")
+    assert sql == (
+        "UPDATE `asterisk`.`detectionm` SET `crmid` = 300052408 "
+        "WHERE `channel` = 'PJSIP/8001';"
+    ), sql
+    print("ok  crmid check")
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     test_raw_to_wav()
@@ -716,6 +882,9 @@ def main() -> int:
     test_direction_origin_rule()
     test_mango_signature()
     test_multipart_signature_roundtrip()
+    test_users_parsing()
+    test_users_endpoint_signature()
+    test_crmid_check()
     test_calls_store()
     test_service_flow()
     test_service_flow_interleave()

@@ -227,7 +227,80 @@ One audit line per call:
  "upload":{"ok":true,"result":1000,"request_id":174249520,"http_status":200,"error":null}}
 ```
 
-## 5. MANGO OFFICE: authentication and limits
+## 5. Finding the MANGO user_id
+
+The recognition endpoint wants the MANGO **`user_id`** of the employee in the
+`user_id` field of the payload, and the detection table stores exactly that id
+in its `crmid` column. The staff list endpoint
+(`POST /vpbx/config/users/request`, MANGO OFFICE API 3.7.1) is where the ids
+come from — `general.user_id` has to be requested explicitly with
+`ext_fields`.
+
+The tool works with the environment alone, no config file needed:
+
+```console
+export MANGO_API_KEY='<Уникальный код вашей АТС>'
+export MANGO_API_SALT='<Ключ для создания подписи>'
+
+# the whole staff list
+.venv/bin/python scripts/mango_users.py
+
+# one employee
+.venv/bin/python scripts/mango_users.py 307
+
+# the raw answer of the API
+.venv/bin/python scripts/mango_users.py --json
+```
+
+```
+extension  user_id    name           department  position        email
+---------  ---------  -------------  ----------  --------------  ---------------
+7001       300052407  Ivan Petrov    IT          lead developer  ivan@example.com
+8001       300052408  Pavel Sidorov  -           -               -
+```
+
+The same is available from the service itself:
+
+```console
+.venv/bin/python -m mango_recorder --config config.yaml --users
+.venv/bin/python -m mango_recorder --config config.yaml --user 307
+```
+
+### Checking the `crmid` column
+
+`--check-crmid` compares the `crmid` of every detection row with the ids that
+MANGO really knows and prints the SQL that repairs the wrong ones:
+
+```console
+.venv/bin/python -m mango_recorder --config config.yaml --check-crmid
+.venv/bin/python scripts/mango_users.py --check-crmid --config config.yaml
+```
+
+```
+channel               crmid      extension  status   mango user_id  name
+--------------------  ---------  ---------  -------  -------------  --------------
+PJSIP/7001            300052407  7001       ok       300052407      Ivan Petrov
+PJSIP/8001            999999     8001       wrong    300052408      Pavel Sidorov
+PJSIP/trunk-1         12345      trunk-1    unknown  -              -
+
+2/4 crmid value(s) are known to MANGO.
+
+UPDATE `asterisk`.`detectionm` SET `crmid` = 300052408 WHERE `channel` = 'PJSIP/8001';
+```
+
+The status of a row is:
+
+| Status | Meaning |
+|---|---|
+| `ok` | the `crmid` is a `user_id` that MANGO knows |
+| `wrong` | the extension is known, but the stored `crmid` is not its id — the SQL fixes it |
+| `unknown` | neither the id nor the extension is known to MANGO (a trunk, a number that was deleted) |
+
+The extension of a channel is taken from its name: `PJSIP/7001-00000001` →
+`7001`, `Local/8001@detection` → `8001`. A `wrong` row is matched by that
+extension, so a `Local/` channel of an employee is checked as well.
+
+## 6. MANGO OFFICE: authentication and limits
 
 ### Authentication
 
@@ -269,7 +342,7 @@ it is sent as is instead of being calculated.
 * a wrong signature is an authorisation error (HTTP 401/403 or a result code
   outside the table) — check `mango.api_key` and `mango.api_salt` first
 
-## 6. Troubleshooting
+## 7. Troubleshooting
 
 | Symptom | Cause / fix |
 |---|---|
@@ -277,11 +350,12 @@ it is sent as is instead of being calculated.
 | `MixMonitor rejected ... Permission denied` | the `MixMonitor` action needs the `system` or `all` privilege (`manager.conf`: `allow = system,all`) |
 | `recording files not ready` | Asterisk did not flush the file, or the service user cannot read the monitor directory |
 | `upload failed ... 3129` | a mono file was sent; check `recording.mode` and `mango.diarization` |
-| `upload failed ... 3300` | `crmid` is not a known MANGO user/member id |
+| `upload failed ... 3300` | `crmid` is not a known MANGO user/member id — `--check-crmid` shows which rows are wrong |
 | `upload failed ... HTTP 413` | the file is over the 100 MB limit, or the call was longer than 30 min |
 | no recording at all | `start_on: answered` and the channel never reaches state 4 → try `start_on: created` |
+| `MANGO returned an empty staff list` | the endpoint answered without employees — try `--json` to see the raw answer |
 
-## 7. Files
+## 8. Files
 
 ```
 mango_recorder/
@@ -290,18 +364,20 @@ mango_recorder/
 ├── calls.py       calls table: history of the calls, upload state, retries
 ├── audio.py       raw -> stereo WAV, r/t -> stereo WAV
 ├── mango_api.py   MANGO OFFICE multipart client and result code handling
+├── users.py       MANGO OFFICE staff list, extension -> user_id, crmid check
 ├── service.py     AMI event handling, recording trigger, upload, audit log
-└── __main__.py    CLI (--check / --dump-table)
+└── __main__.py    CLI (--check / --dump-table / --users / --check-crmid)
 sql/create_tables.sql   detectionm + detectionm_calls
 scripts/
 ├── mango_request.sh      signed request to any VPBX endpoint (curl)
 ├── mango_check_sign.py   find out which body a given signature was made of
-└── mango_diagnose.py     step by step check of the MANGO credentials
+├── mango_diagnose.py     step by step check of the MANGO credentials
+└── mango_users.py        the MANGO staff list: extension -> user_id
 tests/test_smoke.py      offline test suite (no Asterisk, no MySQL, no network)
 config.example.yaml      every option, documented
 ```
 
-## 8. Tests
+## 9. Tests
 
 The test suite runs offline — it does not need Asterisk, MySQL or MANGO:
 
@@ -313,6 +389,6 @@ python3 -m venv .venv
 
 It covers the raw → WAV conversion, the r/t → stereo merge, the channel
 matching, the payload and the MANGO signature (including that the bytes that
-are signed are the bytes that go on the wire), the calls store and both
-recording modes.
+are signed are the bytes that go on the wire), the staff list parsing and its
+signature, the `crmid` check, the calls store and both recording modes.
 

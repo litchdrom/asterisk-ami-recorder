@@ -3,6 +3,9 @@
     python -m mango_recorder --config config.yaml          # run the service
     python -m mango_recorder --config config.yaml --check  # validate everything
     python -m mango_recorder --config config.yaml --dump-table
+    python -m mango_recorder --config config.yaml --users   # the MANGO staff list
+    python -m mango_recorder --config config.yaml --user 307
+    python -m mango_recorder --config config.yaml --check-crmid
 """
 
 from __future__ import annotations
@@ -12,13 +15,21 @@ import asyncio
 import logging
 import sys
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 from panoramisk import Manager
 
 from .config import AppConfig, ConfigError
 from .detection import DetectionTable
+from .mango_api import MangoApiError, MangoClient
 from .service import RecorderService
+from .users import (
+    check_crmids,
+    fetch_users,
+    format_crmid_report,
+    format_crmid_sql,
+    format_users_table,
+)
 
 
 def setup_logging(cfg: AppConfig) -> logging.Logger:
@@ -110,6 +121,63 @@ async def _check_ami(cfg: AppConfig, log: logging.Logger) -> int:
     return 0
 
 
+def _print_users(cfg: AppConfig, log: logging.Logger, extension: Optional[str]) -> int:
+    """The MANGO staff list, with the user_id of every employee."""
+
+    client = MangoClient(cfg.mango, log)
+    try:
+        users = fetch_users(client, extension=extension, log=log)
+    except MangoApiError as exc:
+        log.error("cannot read the MANGO staff list: %s", exc)
+        return 1
+
+    if not users:
+        if extension:
+            log.error("MANGO does not know the extension %r", extension)
+        else:
+            log.error("MANGO returned an empty staff list")
+        return 1
+
+    print(format_users_table(users))
+    return 0
+
+
+def _check_crmid(cfg: AppConfig, log: logging.Logger) -> int:
+    """Check the crmid column of the detection table against the MANGO ids."""
+
+    table = DetectionTable(cfg, log)
+    try:
+        table.reload()
+    except Exception as exc:
+        log.error(
+            "cannot read %s.%s: %s", cfg.mysql.database, cfg.mysql.table, exc
+        )
+        return 1
+
+    client = MangoClient(cfg.mango, log)
+    try:
+        users = fetch_users(client, log=log)
+    except MangoApiError as exc:
+        log.error("cannot read the MANGO staff list: %s", exc)
+        return 1
+
+    if not users:
+        log.error("MANGO returned an empty staff list")
+        return 1
+
+    checks = check_crmids(table.rows, users)
+    print(format_crmid_report(checks))
+
+    qualified = f"`{cfg.mysql.database}`.`{cfg.mysql.table}`"
+    sql = format_crmid_sql(
+        checks, qualified, cfg.detection.crmid_column, cfg.detection.channel_column
+    )
+    if sql:
+        print()
+        print(sql)
+    return 0
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         prog="mango-recorder",
@@ -124,6 +192,21 @@ def main(argv=None) -> int:
     parser.add_argument(
         "--dump-table", action="store_true", help="print the detection table and exit"
     )
+    parser.add_argument(
+        "--users",
+        action="store_true",
+        help="print the MANGO staff list with the user_id of every employee",
+    )
+    parser.add_argument(
+        "--user",
+        metavar="EXTENSION",
+        help="print one MANGO employee (its internal extension)",
+    )
+    parser.add_argument(
+        "--check-crmid",
+        action="store_true",
+        help="check the crmid column of the detection table against the MANGO ids",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -133,6 +216,12 @@ def main(argv=None) -> int:
         return 2
 
     log = setup_logging(cfg)
+
+    if args.users or args.user:
+        return _print_users(cfg, log, args.user)
+
+    if args.check_crmid:
+        return _check_crmid(cfg, log)
 
     if args.check or args.dump_table:
         status = _check_database(cfg, log)

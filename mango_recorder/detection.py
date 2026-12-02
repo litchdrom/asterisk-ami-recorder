@@ -28,6 +28,24 @@ def base_channel(name: str) -> str:
     return _UNIQUE_SUFFIX.sub("", name or "")
 
 
+def channel_extension(name: str) -> str:
+    """The extension part of a channel name.
+
+    ``PJSIP/7001-00000001`` -> ``7001``
+    ``Local/8001@detection`` -> ``8001``
+    ``SIP/trunk-00000009``   -> ``trunk``
+
+    It is used to find the MANGO employee of a channel.
+    """
+
+    base = base_channel(name)
+    if "/" in base:
+        base = base.rsplit("/", 1)[1]
+    if "@" in base:
+        base = base.split("@", 1)[0]
+    return base.strip()
+
+
 @dataclass
 class DetectionRow:
     """One row of the detection table."""

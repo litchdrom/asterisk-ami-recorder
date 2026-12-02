@@ -66,6 +66,8 @@ recording:
 
 mango:
   url: "https://app.mango-office.ru/vpbx/offline_record/recognize"
+  # The staff list endpoint.  Leave it empty: it is derived from the url above.
+  users_url: ""
   # «Уникальный код вашей АТС»  (ЛК → Интеграции → API коннектор)
   api_key: "${MANGO_API_KEY}"
   # «Ключ для создания подписи» - it is never sent, it only signs the request:
