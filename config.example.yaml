@@ -65,6 +65,19 @@ detection:
   # trunk access code in front) do not overlap.
   extension_number_ranges:
     - "101-599"
+  # The numbers of the extension peers, e.g. 00401-00999.  A first channel
+  # that carries one of them is a peer, not a trunk: the number that was
+  # dialled decides then whether the call went out or was internal.
+  peer_number_ranges:
+    - "00401-00999"
+  # The first channel is a peer: 7 or 10 digits means the call went out,
+  # 3 or 4 digits an internal call that is not uploaded.
+  peer_outbound_digit_lengths:
+    - 7
+    - 10
+  peer_internal_digit_lengths:
+    - 3
+    - 4
 
 recording:
   directory: "/var/spool/asterisk/monitor"         # asterisk.conf [directories] monitored

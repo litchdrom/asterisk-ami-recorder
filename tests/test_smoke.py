@@ -1177,6 +1177,234 @@ def test_direction_by_numbering_plan() -> None:
     print("ok  direction by numbering plan")
 
 
+def test_peer_decision_table() -> None:
+    """The rules of the peer: the dialled number decides."""
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _config(Path(tmp))
+            cfg.detection.network_channel_patterns = ("SIP/isp*",)
+            cfg.detection.extension_number_ranges = ("101-599",)
+            cfg.detection.peer_number_ranges = ("00401-00999",)
+            cfg.detection.peer_outbound_digit_lengths = (7, 10)
+            cfg.detection.peer_internal_digit_lengths = (3, 4)
+
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [
+                DetectionRow(channel="SIP/00607", crmid=22),
+                DetectionRow(channel="SIP/isp0", crmid=33),
+                DetectionRow(channel="SIP/307", crmid=11),
+            ]
+
+            async def new_channel(channel: str, uniqueid: str, caller: str) -> None:
+                await service.on_event(
+                    service.manager,
+                    Message(
+                        {
+                            "Event": "Newchannel",
+                            "Channel": channel,
+                            "CallerIDNum": caller,
+                            "Uniqueid": uniqueid,
+                        }
+                    ),
+                )
+
+            async def dial(source: str, destination: str, connected: str) -> None:
+                await service.on_event(
+                    service.manager,
+                    Message(
+                        {
+                            "Event": "Dial",
+                            "Source": source,
+                            "Destination": destination,
+                            "CallerIDNum": "307",
+                            "ConnectedLineNum": connected,
+                            "SubEvent": "Begin",
+                        }
+                    ),
+                )
+
+            # ---- the peer 00607 dials a 10 digit number: OUT ----------
+            await new_channel("SIP/00607-00000001", "1699999999.1", "307")
+            await new_channel("SIP/3752912345-00000002", "1699999999.2", "307")
+            await dial("SIP/00607-00000001", "SIP/3752912345-00000002", "3752912345")
+
+            session = service.sessions["SIP/00607-00000001"]
+            direction, source = service._resolve_direction(session)
+            assert direction == "OUT", (direction, source)
+            assert source == "ami:origin:peer:outbound", source
+            assert session.skip is False
+
+            # ---- the peer 00607 dials a 7 digit number: OUT -----------
+            service.sessions.clear()
+            service.dial_edges.clear()
+            await new_channel("SIP/00607-00000003", "1699999999.3", "307")
+            await new_channel("SIP/1234567-00000004", "1699999999.4", "307")
+            await dial("SIP/00607-00000003", "SIP/1234567-00000004", "1234567")
+
+            session = service.sessions["SIP/00607-00000003"]
+            direction, source = service._resolve_direction(session)
+            assert direction == "OUT", (direction, source)
+            assert source == "ami:origin:peer:outbound", source
+            assert session.skip is False
+
+            # ---- the peer 00607 dials a 3 digit number: internal -----
+            service.sessions.clear()
+            service.dial_edges.clear()
+            await new_channel("SIP/00607-00000005", "1699999999.5", "307")
+            await new_channel("SIP/307-00000006", "1699999999.6", "307")
+            await dial("SIP/00607-00000005", "SIP/307-00000006", "307")
+
+            session = service.sessions["SIP/00607-00000005"]
+            direction, source = service._resolve_direction(session)
+            assert source == "ami:origin:peer:internal", source
+            assert session.skip is True, "the internal call must be skipped"
+            assert "internal call" in session.skip_reason
+
+            # ---- a trunk: IN -----------------------------------------
+            service.sessions.clear()
+            service.dial_edges.clear()
+            await new_channel("SIP/isp0-00000009", "1699999999.9", "375298765432")
+            await new_channel("SIP/307-00000010", "1699999999.10", "375298765432")
+            await dial("SIP/isp0-00000009", "SIP/307-00000010", "307")
+
+            session = service.sessions["SIP/isp0-00000009"]
+            direction, source = service._resolve_direction(session)
+            assert direction == "IN", (direction, source)
+            assert source == "ami:origin:network", source
+
+            # ---- an extension: OUT ------------------------------------
+            service.sessions.clear()
+            service.dial_edges.clear()
+            await new_channel("SIP/307-00000011", "1699999999.11", "307")
+            await new_channel("SIP/00607-00000012", "1699999999.12", "307")
+            await dial("SIP/307-00000011", "SIP/00607-00000012", "00607")
+
+            session = service.sessions["SIP/307-00000011"]
+            direction, source = service._resolve_direction(session)
+            assert direction == "OUT", (direction, source)
+            assert source == "ami:origin:internal", source
+
+    asyncio.run(scenario())
+    print("ok  peer decision table")
+
+
+def test_internal_call_is_skipped() -> None:
+    """An internal call is detected, but never uploaded."""
+
+    class FakeStore:
+        def __init__(self):
+            self.rows = []
+
+        def create(self, session, meta, json_body, wav_file, status="pending"):
+            self.rows.append((session.channel, meta.direction, status))
+            return 7
+
+        def finish(self, *args, **kwargs):
+            pass
+
+        def pending(self, limit=20):
+            return []
+
+        def mark_failed(self, *args, **kwargs):
+            pass
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            cfg = _config(directory)
+            cfg.detection.extension_number_ranges = ("101-599",)
+            cfg.detection.peer_number_ranges = ("00401-00999",)
+            cfg.detection.peer_outbound_digit_lengths = (7, 10)
+            cfg.detection.peer_internal_digit_lengths = (3, 4)
+
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [DetectionRow(channel="SIP/00607", crmid=22)]
+            store = FakeStore()
+            service.store = store  # type: ignore[assignment]
+
+            def fake_upload(*args, **kwargs):
+                raise AssertionError("an internal call must not be uploaded")
+
+            service.mango.upload = fake_upload  # type: ignore[assignment]
+
+            await service.on_event(
+                service.manager,
+                Message(
+                    {
+                        "Event": "Newchannel",
+                        "Channel": "SIP/00607-00000001",
+                        "CallerIDNum": "307",
+                        "Uniqueid": "1699999999.1",
+                    }
+                ),
+            )
+            await service.on_event(
+                service.manager,
+                Message(
+                    {
+                        "Event": "Newstate",
+                        "Channel": "SIP/00607-00000001",
+                        "ChannelState": "4",
+                    }
+                ),
+            )
+            await asyncio.sleep(0)
+
+            action = service.manager.actions[0]
+            assert action["Action"] == "MixMonitor", action
+            rx_name = action["Options"].split("r(")[1].split(")")[0]
+            tx_name = action["Options"].split("t(")[1].split(")")[0]
+            for name in (rx_name, tx_name):
+                (directory / name).write_bytes(
+                    b"".join(struct.pack("<hh", rx, tx) for rx, tx in ((1, 10), (2, 20)))
+                )
+
+            # the peer dials a 3 digit number: an internal call
+            await service.on_event(
+                service.manager,
+                Message(
+                    {
+                        "Event": "Dial",
+                        "Source": "SIP/00607-00000001",
+                        "Destination": "SIP/307-00000002",
+                        "CallerIDNum": "307",
+                        "ConnectedLineNum": "307",
+                        "SubEvent": "Begin",
+                    }
+                ),
+            )
+            await service.on_event(
+                service.manager,
+                Message(
+                    {
+                        "Event": "Hangup",
+                        "Channel": "SIP/00607-00000001",
+                        "Cause": "0",
+                    }
+                ),
+            )
+            if service._tasks:
+                await asyncio.gather(*list(service._tasks), return_exceptions=True)
+
+            # nothing was uploaded, the recording files are gone
+            assert store.rows == [("SIP/00607-00000001", "IN", "skipped")], store.rows
+            assert not (directory / rx_name).exists()
+            assert not (directory / tx_name).exists()
+
+            # the audit log says that the call was skipped
+            audit = Path(cfg.audit_log).read_text(encoding="utf-8").strip()
+            record = json.loads(audit)
+            assert record["skipped"] is True, record
+            assert record["direction_source"] == "ami:origin:peer:internal", record
+            assert record["upload"]["ok"] is False, record
+
+    asyncio.run(scenario())
+    print("ok  internal call is skipped")
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     test_raw_to_wav()
@@ -1188,6 +1416,8 @@ def main() -> int:
     test_trunk_recognised_by_context()
     test_number_ranges()
     test_direction_by_numbering_plan()
+    test_peer_decision_table()
+    test_internal_call_is_skipped()
     test_mango_signature()
     test_multipart_signature_roundtrip()
     test_users_parsing()

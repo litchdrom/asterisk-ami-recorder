@@ -133,6 +133,7 @@ class CallStore:
         meta,
         json_body: str,
         wav_file: str,
+        status: str = STATUS_PENDING,
     ) -> Optional[int]:
         """Insert the call as pending and return its row id."""
 
@@ -162,7 +163,7 @@ class CallStore:
                     stopped.replace(tzinfo=None) if stopped else None,
                     session.duration,
                     wav_file,
-                    STATUS_PENDING,
+                    status,
                     json_body,
                 ),
             )

@@ -30,7 +30,7 @@ from typing import Dict, List, Optional, Tuple
 from panoramisk import Manager
 
 from . import audio
-from .calls import CallStore
+from .calls import STATUS_SKIPPED, CallStore
 from .config import AppConfig
 from .detection import (
     DetectionTable,
@@ -93,6 +93,9 @@ class CallSession:
     files: Dict[str, str] = field(default_factory=dict)
     wav_path: Optional[str] = None
     errors: List[str] = field(default_factory=list)
+    # An internal call: it is detected, but it is not uploaded.
+    skip: bool = False
+    skip_reason: str = ""
 
     @property
     def duration(self) -> Optional[float]:
@@ -432,6 +435,25 @@ class RecorderService:
         call_id: Optional[int] = None
         keep_wav = False
         try:
+            # The direction is resolved first: an internal call is detected,
+            # but it is never uploaded.
+            self._resolve_direction(session)
+            if session.skip:
+                self.log.info(
+                    "%s is skipped: %s", session.channel, session.skip_reason
+                )
+                session.errors.append(session.skip_reason)
+                meta = self._build_meta(session)
+                await asyncio.to_thread(
+                    self.store.create,
+                    session,
+                    meta,
+                    "",
+                    "",
+                    STATUS_SKIPPED,
+                )
+                return
+
             directory = Path(self.cfg.recording.directory)
             sources = [directory / name for name in session.files.values()]
             if not sources:
@@ -631,6 +653,79 @@ class RecorderService:
 
         return False
 
+    def _classify_origin(self, origin: str) -> str:
+        """What kind of leg the call came from.
+
+        extension - one of your extensions: the employee placed the call
+        peer      - an extension peer (00401-00999): the number that was
+                    dialled decides then, see _peer_decision
+        network   - a trunk: the call came in from the network
+        unknown   - nothing is known about the leg
+        """
+
+        detection = self.cfg.detection
+        number = channel_number(origin)
+        extension_ranges = parse_number_ranges(detection.extension_number_ranges)
+        peer_ranges = parse_number_ranges(detection.peer_number_ranges)
+
+        if number is not None and extension_ranges:
+            if number_in_ranges(number, extension_ranges):
+                return "extension"
+        if number is not None and peer_ranges:
+            if number_in_ranges(number, peer_ranges):
+                return "peer"
+        if number is not None and (extension_ranges or peer_ranges):
+            # the numbering plan is configured: every other number belongs to
+            # the network
+            return "network"
+
+        # no numbering plan, or no number in the name: the name patterns and
+        # the Asterisk context decide
+        is_network = self._origin_is_network(origin)
+        if is_network is True:
+            return "network"
+        if is_network is False:
+            return "extension"
+        return "unknown"
+
+    def _dialled_number(self, session: CallSession) -> str:
+        """The number that was dialled to reach the far end of the call."""
+
+        terminal = self._terminal_connected(session)
+        if terminal:
+            return terminal
+        return session.connected_line or ""
+
+    def _peer_decision(self, session: CallSession) -> Optional[Tuple[str, str]]:
+        """The direction of a call whose first channel is an extension peer.
+
+        The number that was dialled decides: 7 or 10 digits means the call
+        went out, 3 or 4 digits an internal call that is not uploaded.
+        """
+
+        detection = self.cfg.detection
+        dialled = self._dialled_number(session)
+        length = len(dialled)
+
+        if length and length in detection.peer_outbound_digit_lengths:
+            return "OUT", "ami:origin:peer:outbound"
+
+        if length and length in detection.peer_internal_digit_lengths:
+            session.skip = True
+            session.skip_reason = (
+                f"internal call: the dialled number {dialled} has {length} digits"
+            )
+            return "IN", "ami:origin:peer:internal"
+
+        if not session.direction_source:
+            self.log.warning(
+                "the peer %s dialled %s (%d digits): the direction is unknown",
+                session.origin or session.channel,
+                dialled or "?",
+                length,
+            )
+        return None
+
     def _resolve_direction(self, session: CallSession) -> Tuple[str, str]:
         """Return (direction, source) for the call."""
 
@@ -642,15 +737,22 @@ class RecorderService:
             origin = self._find_origin(session)
             if origin:
                 session.origin = origin
-                is_network = self._origin_is_network(origin)
-                if is_network is True:
+                kind = self._classify_origin(origin)
+
+                if kind == "network":
                     return "IN", "ami:origin:network"
-                if is_network is False:
+                if kind == "extension":
                     return "OUT", "ami:origin:internal"
-                self.log.warning(
-                    "the origin of %s is a Local channel, direction is not clear",
-                    session.channel,
-                )
+                if kind == "peer":
+                    decision = self._peer_decision(session)
+                    if decision:
+                        return decision
+                elif kind == "unknown" and origin.startswith("local:"):
+                    self.log.warning(
+                        "the origin of %s is a Local channel, direction is not clear",
+                        session.channel,
+                    )
+                # unknown: the dial rule below decides
 
         if session.dial_direction:
             return session.dial_direction, session.dial_direction_source
@@ -698,7 +800,10 @@ class RecorderService:
         return 1 if self.cfg.mango.employee_side == "rx" else -1
 
     def _build_meta(self, session: CallSession) -> CallMeta:
-        direction, source = self._resolve_direction(session)
+        if session.direction and session.direction_source:
+            direction, source = session.direction, session.direction_source
+        else:
+            direction, source = self._resolve_direction(session)
         session.direction = direction
         session.direction_source = source
 
@@ -772,6 +877,8 @@ class RecorderService:
             "direction_source": session.direction_source,
             "dial_direction": session.dial_direction,
             "origin": session.origin,
+            "skipped": session.skip,
+            "skip_reason": session.skip_reason,
             "from": session.from_number or session.caller_id,
             "to": session.to_number or session.connected_line,
             "start_utc": session.started_at.isoformat() if session.started_at else None,

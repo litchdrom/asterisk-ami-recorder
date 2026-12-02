@@ -141,6 +141,15 @@ class DetectionConfig:
     # other numbered channel (00607) is a network leg.  The length is part of
     # the range, so 101-599 and 00401-00999 do not overlap.
     extension_number_ranges: tuple = ()
+    # The numbers of your extension peers, e.g. ("00401-00999",).  A first
+    # channel that carries one of them is a peer, not a trunk: the number that
+    # was dialled decides then whether the call went out or was internal.
+    peer_number_ranges: tuple = ()
+    # The length of the dialled number that means "the call went out".
+    peer_outbound_digit_lengths: tuple = ()
+    # The length of the dialled number that means "an internal call" - such a
+    # call is not uploaded.
+    peer_internal_digit_lengths: tuple = ()
 
 
 @dataclass

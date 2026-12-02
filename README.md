@@ -149,6 +149,9 @@ chmod 750 /var/spool/asterisk/monitor
 | `detection.network_channel_patterns` | the channel names that belong to the network (the trunks) |
 | `detection.network_contexts` | the Asterisk contexts that belong to the network — see below |
 | `detection.extension_number_ranges` | the number range of your extensions, e.g. `["101-599"]` — see below |
+| `detection.peer_number_ranges` | the number range of your extension peers, e.g. `["00401-00999"]` |
+| `detection.peer_outbound_digit_lengths` | the length of the dialled number that means "the call went out" |
+| `detection.peer_internal_digit_lengths` | the length of the dialled number that means "an internal call" |
 | `recording.directory` | Asterisk monitor spool directory |
 | `recording.mode` | `split` (r/t files → stereo WAV) or `interleave` (`.raw` with `D` → stereo WAV) |
 | `recording.start_on` | `answered` (default) or `created` |
@@ -171,7 +174,8 @@ The direction is resolved in this order:
      matches `detection.network_channel_patterns`, was created in one of the
      `detection.network_contexts`, or carries a number that is outside
      `detection.extension_number_ranges`; otherwise it was placed **OUT** by
-     an internal extension.
+     an internal extension. A leg that carries a **peer** number is decided
+     by the number that was dialled — see below.
      This matters because a `Local/` channel is never the outer leg of a
      call: its own `Dial` role would always say "IN".
    * `dial` — simple rule: the described channel is the `Dial` `Source` →
@@ -244,6 +248,44 @@ therefore classified as network legs automatically.
 With the numbering plan alone, and without a single name pattern: a call
 that arrives on `SIP/00607` and is answered by extension 307 is `IN`, and a
 call that 307 makes to `SIP/00607` is `OUT`.
+
+#### Extension peers: the dialled number decides
+
+A **peer** is not a trunk. `00401-00999` are the parallel numbers of your
+extensions, and a call whose **first channel** is a peer is decided by the
+number that was dialled:
+
+```yaml
+detection:
+  extension_number_ranges: ["101-599"]        # your extensions
+  peer_number_ranges: ["00401-00999"]         # the peers
+  peer_outbound_digit_lengths: [7, 10]         # -> OUT
+  peer_internal_digit_lengths: [3, 4]          # -> an internal call, skipped
+```
+
+| First channel | Dialled number | Result |
+|---|---|---|
+| a peer (`SIP/00607`) | 7 or 10 digits | `OUT` — the employee called out |
+| a peer (`SIP/00607`) | 3 or 4 digits | an internal call — **skipped**, not uploaded |
+| a trunk (`SIP/isp0`) | any | `IN` — the call came from the network |
+| an extension (`SIP/307`) | any | `OUT` — the employee called |
+
+An internal call is detected and recorded, but it is never sent to MANGO:
+the recording files are deleted, the row in the calls table gets the status
+`skipped`, and the audit log says `"skipped": true`.
+
+The `direction_source` of the audit record tells which rule decided:
+
+| `direction_source` | Meaning |
+|---|---|
+| `ami:origin:network` | the first channel is a trunk → `IN` |
+| `ami:origin:internal` | the first channel is an extension → `OUT` |
+| `ami:origin:peer:outbound` | the first channel is a peer, the dialled number is long → `OUT` |
+| `ami:origin:peer:internal` | the first channel is a peer, the dialled number is short → skipped |
+
+The numbering plan is only used when it is configured — without
+`extension_number_ranges` and `peer_number_ranges` the channel names and the
+contexts decide, as before.
 
 If the described channel of such a call is the trunk leg itself
 (`SIP/00607`), put a pattern for it into `detectionm` and set the
@@ -472,6 +514,8 @@ it is sent as is instead of being calculated.
 | `upload failed ... 3300` | `crmid` is not a known MANGO user/member id — `--check-crmid` shows which rows are wrong |
 | `upload failed ... HTTP 413` | the file is over the 100 MB limit, or the call was longer than 30 min |
 | no recording at all | `start_on: answered` and the channel never reaches state 4 → try `start_on: created` |
+| the call is detected but never uploaded | it was an internal call: the first channel is a peer and the dialled number is short (`detection.peer_internal_digit_lengths`) |
+| the direction is wrong for some calls | look at `direction_source` in the audit log, it names the rule that decided |
 | `MANGO returned an empty staff list` | the endpoint answered without employees — try `--json` to see the raw answer |
 
 ## 8. Files
