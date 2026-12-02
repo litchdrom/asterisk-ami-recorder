@@ -1,7 +1,12 @@
 # Asterisk -> MANGO OFFICE offline speech recognition recorder
 #
 # Every ${VAR} is read from the environment.  ${VAR:-default} has a fallback.
-# Secrets belong in the environment (systemd EnvironmentFile), never in this file.
+# The secrets belong in the environment or in a .env file next to this one
+# (see .env.example), never in this file.
+
+# The .env file the secrets are read from.  Leave it empty: the recorder
+# looks for a .env next to this file.
+# env_file: ".env"
 
 log_level: INFO
 log_file: ""                                        # /var/log/asterisk-ami-recorder/recorder.log

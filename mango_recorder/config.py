@@ -16,6 +16,8 @@ from typing import Any, Dict, Optional
 
 import yaml
 
+from .env import apply_env_file, find_env_file
+
 
 class ConfigError(RuntimeError):
     """Raised when the configuration file is missing or malformed."""
@@ -223,15 +225,33 @@ class AppConfig:
     log_level: str = "INFO"
     log_file: str = ""
     audit_log: str = "/var/log/asterisk-ami-recorder/audit.jsonl"
+    # The .env file the secrets were read from (empty = none).  It is set
+    # automatically, it does not have to be written in the config file.
+    env_file: str = ""
 
     @classmethod
-    def from_yaml(cls, path: str | Path) -> "AppConfig":
+    def from_yaml(
+        cls, path: str | Path, env_file: str | Path | None = None
+    ) -> "AppConfig":
         cfg_path = Path(path)
         if not cfg_path.is_file():
             raise ConfigError(f"config file not found: {cfg_path}")
         raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
         if not isinstance(raw, dict):
             raise ConfigError("config root must be a mapping")
+
+        # The .env file is read *before* the ${VAR} placeholders are expanded.
+        named = ""
+        if env_file:
+            named = str(env_file)
+        elif raw.get("env_file"):
+            named = str(raw["env_file"])
+            if not os.path.isabs(named):
+                named = str(cfg_path.resolve().parent / named)
+        env_path = find_env_file(cfg_path, named)
+        if env_path:
+            apply_env_file(env_path)
+
         raw = _expand_env(raw)
 
         known = {item.name for item in fields(cls)}
@@ -251,6 +271,7 @@ class AppConfig:
             audit_log=raw.get(
                 "audit_log", "/var/log/asterisk-ami-recorder/audit.jsonl"
             ),
+            env_file=str(env_path) if env_path else "",
         )
         cfg.validate()
         return cfg

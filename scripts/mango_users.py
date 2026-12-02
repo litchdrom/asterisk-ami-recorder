@@ -39,6 +39,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from mango_recorder.config import AppConfig, ConfigError, MangoConfig
 from mango_recorder.detection import DetectionTable
+from mango_recorder.env import apply_env_file, find_env_file
 from mango_recorder.mango_api import MangoApiError, MangoClient
 from mango_recorder.users import (
     check_crmids,
@@ -117,6 +118,11 @@ def main(argv=None) -> int:
         "--config", help="config file; needed for --check-crmid (MySQL settings)"
     )
     parser.add_argument(
+        "--env-file",
+        metavar="PATH",
+        help=".env file with the secrets (default: .env next to the config file)",
+    )
+    parser.add_argument(
         "--check-crmid",
         action="store_true",
         help="check the crmid column of the detection table against the MANGO ids",
@@ -127,6 +133,14 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+
+    # The .env file is read before the secrets are taken from the environment.
+    env_path = find_env_file(args.config, args.env_file)
+    if env_path:
+        apply_env_file(env_path)
+        LOG.info("environment file: %s", env_path)
+    elif args.env_file:
+        LOG.warning("the environment file %s does not exist", args.env_file)
 
     app_cfg: AppConfig | None = None
     if args.config:

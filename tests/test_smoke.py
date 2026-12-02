@@ -872,6 +872,108 @@ def test_crmid_check() -> None:
     print("ok  crmid check")
 
 
+def test_env_parsing() -> None:
+    """The .env file: the usual formats."""
+
+    from mango_recorder.env import parse_env
+
+    values = parse_env(
+        "\n".join(
+            [
+                "# a comment",
+                "",
+                "MANGO_API_KEY=abc123",
+                "  export AMI_SECRET='sec ret'  ",
+                'MYSQL_PASSWORD="a value with spaces"',
+                "EMPTY=",
+                'QUOTED="line\\nbreak"',
+                "NO_EQUALS_SIGN",
+                "HASH=# not a comment",
+                "WITH_COMMENT=value # trailing",
+            ]
+        )
+    )
+
+    assert values["MANGO_API_KEY"] == "abc123"
+    assert values["AMI_SECRET"] == "sec ret"
+    assert values["MYSQL_PASSWORD"] == "a value with spaces"
+    assert values["EMPTY"] == ""
+    assert values["QUOTED"] == "line\nbreak"
+    assert values["HASH"] == "# not a comment"
+    assert values["WITH_COMMENT"] == "value"
+    assert "NO_EQUALS_SIGN" not in values
+    print("ok  env parsing")
+
+
+def test_env_file_does_not_override() -> None:
+    """A variable that is already set wins over the .env file."""
+
+    import os
+
+    from mango_recorder.env import apply_env_file
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / ".env"
+        path.write_text(
+            "AMR_TEST_ALREADY=from_file\nAMR_TEST_NEW=from_file\n", encoding="utf-8"
+        )
+
+        os.environ["AMR_TEST_ALREADY"] = "from_environment"
+        try:
+            applied = apply_env_file(path)
+            assert os.environ["AMR_TEST_ALREADY"] == "from_environment"
+            assert os.environ["AMR_TEST_NEW"] == "from_file"
+            assert "AMR_TEST_ALREADY" not in applied
+            assert applied["AMR_TEST_NEW"] == "from_file"
+        finally:
+            os.environ.pop("AMR_TEST_ALREADY", None)
+            os.environ.pop("AMR_TEST_NEW", None)
+    print("ok  env file does not override")
+
+
+def test_config_reads_the_env_file() -> None:
+    """The secrets of the config file can come from a .env file."""
+
+    import os
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        (tmp_path / ".env").write_text(
+            "AMR_MYSQL_PASSWORD=from_env_file\nAMR_MANGO_KEY=key_from_env\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "config.yaml").write_text(
+            "\n".join(
+                [
+                    "mysql:",
+                    "  user: test",
+                    '  password: "${AMR_MYSQL_PASSWORD}"',
+                    "mango:",
+                    '  api_key: "${AMR_MANGO_KEY}"',
+                    '  api_salt: "${AMR_MANGO_SALT}"',
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        os.environ["AMR_MANGO_SALT"] = "salt_from_environment"
+        try:
+            cfg = AppConfig.from_yaml(tmp_path / "config.yaml")
+            assert cfg.mysql.password == "from_env_file"
+            assert cfg.mango.api_key == "key_from_env"
+            assert cfg.mango.api_salt == "salt_from_environment"
+            assert Path(cfg.env_file).name == ".env"
+            assert Path(cfg.env_file).is_file()
+        finally:
+            for name in (
+                "AMR_MYSQL_PASSWORD",
+                "AMR_MANGO_KEY",
+                "AMR_MANGO_SALT",
+            ):
+                os.environ.pop(name, None)
+    print("ok  config reads the env file")
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     test_raw_to_wav()
@@ -885,6 +987,9 @@ def main() -> int:
     test_users_parsing()
     test_users_endpoint_signature()
     test_crmid_check()
+    test_env_parsing()
+    test_env_file_does_not_override()
+    test_config_reads_the_env_file()
     test_calls_store()
     test_service_flow()
     test_service_flow_interleave()

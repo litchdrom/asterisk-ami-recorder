@@ -185,6 +185,11 @@ def main(argv=None) -> int:
     )
     parser.add_argument("-c", "--config", default="config.yaml", help="config file")
     parser.add_argument(
+        "--env-file",
+        metavar="PATH",
+        help=".env file with the secrets (default: .env next to the config file)",
+    )
+    parser.add_argument(
         "--check",
         action="store_true",
         help="check the config, the detection table and the AMI connection, then exit",
@@ -210,12 +215,17 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        cfg = AppConfig.from_yaml(args.config)
+        cfg = AppConfig.from_yaml(args.config, args.env_file)
     except ConfigError as exc:
         print(f"configuration error: {exc}", file=sys.stderr)
         return 2
 
     log = setup_logging(cfg)
+
+    if args.env_file and not cfg.env_file:
+        log.warning("the environment file %s does not exist", args.env_file)
+    elif cfg.env_file:
+        log.info("environment file: %s", cfg.env_file)
 
     if args.users or args.user:
         return _print_users(cfg, log, args.user)

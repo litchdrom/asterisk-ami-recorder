@@ -58,12 +58,41 @@ cd /opt/asterisk-ami-recorder
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 cp config.example.yaml config.yaml
-$EDITOR config.yaml                     # secrets come from the environment
+cp .env.example .env
+chmod 600 .env
+$EDITOR .env                              # the secrets
 ```
 
 Secrets are **not** stored in `config.yaml`. Every value may reference an
 environment variable (`${VAR}`) or an environment variable with a fallback
-(`${VAR:-default}`):
+(`${VAR:-default}`), and the variables can come from the environment or from a
+**.env file**:
+
+```
+MANGO_API_KEY=xxxx
+MANGO_API_SALT=yyyy
+MYSQL_PASSWORD="a value with spaces"
+```
+
+The recorder looks for the `.env` file **next to `config.yaml`** (and then in
+the current directory). Another file can be named explicitly:
+
+```console
+.venv/bin/python -m mango_recorder --config config.yaml --env-file /etc/recorder.env
+```
+
+The rules of the file:
+
+* `KEY=value`, `export KEY=value` and `#` comments are accepted
+* the value may be quoted with `"` or `'`, the quotes are removed
+* an unquoted value ends at the first `#` that follows a space
+* **a variable that is already set in the environment wins** — the file only
+  fills the gaps, so a systemd `EnvironmentFile`, a container `env_file` or a
+  one-off override still works
+
+`.env` is in `.gitignore`; `.env.example` is the template.
+
+The environment alone works as well, if you prefer it:
 
 ```console
 export AMI_USERNAME=mango AMI_SECRET=... \
@@ -81,7 +110,8 @@ After=network.target asterisk.service
 [Service]
 Type=simple
 WorkingDirectory=/opt/asterisk-ami-recorder
-EnvironmentFile=/etc/asterisk-ami-recorder.env
+# the secrets: either a .env next to config.yaml, or an EnvironmentFile
+EnvironmentFile=-/etc/asterisk-ami-recorder.env
 ExecStart=/opt/asterisk-ami-recorder/.venv/bin/python -m mango_recorder --config config.yaml
 Restart=always
 RestartSec=5
@@ -91,6 +121,10 @@ Group=asterisk
 [Install]
 WantedBy=multi-user.target
 ```
+
+With the `.env` file next to `config.yaml` the `EnvironmentFile` line is not
+needed at all; it is only there for the setups that keep the secrets in
+`/etc`. The leading `-` makes systemd ignore the file when it does not exist.
 
 The service user must be able to **read and delete** the recordings in the
 Asterisk monitor directory:
@@ -252,6 +286,13 @@ export MANGO_API_SALT='<Ключ для создания подписи>'
 .venv/bin/python scripts/mango_users.py --json
 ```
 
+A `.env` file works as well — the tool reads the one next to `config.yaml`,
+or the one in the current directory:
+
+```console
+.venv/bin/python scripts/mango_users.py --env-file /etc/recorder.env
+```
+
 ```
 extension  user_id    name           department  position        email
 ---------  ---------  -------------  ----------  --------------  ---------------
@@ -360,6 +401,7 @@ it is sent as is instead of being calculated.
 ```
 mango_recorder/
 ├── config.py      configuration model, ${VAR} expansion, validation
+├── env.py         the .env file: parsing and loading
 ├── detection.py   detection table: load, auto-detect columns, channel matching
 ├── calls.py       calls table: history of the calls, upload state, retries
 ├── audio.py       raw -> stereo WAV, r/t -> stereo WAV
@@ -375,6 +417,7 @@ scripts/
 └── mango_users.py        the MANGO staff list: extension -> user_id
 tests/test_smoke.py      offline test suite (no Asterisk, no MySQL, no network)
 config.example.yaml      every option, documented
+.env.example             the template of the file with the secrets
 ```
 
 ## 9. Tests
