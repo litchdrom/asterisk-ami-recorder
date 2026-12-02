@@ -1,0 +1,241 @@
+"""Reading and matching of the `asterisk`.`detectionm` MySQL table.
+
+The table maps a channel (or a channel pattern) to a CRM id (`crmid`).
+Optional columns (direction, member id, enabled) are auto-detected through
+information_schema so the script also works with a schema it has never seen.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import logging
+import re
+import time
+from dataclasses import dataclass
+from typing import Dict, List, Optional
+
+import pymysql
+
+from .config import AppConfig
+
+# Asterisk appends a numeric uniqueid to a channel name: "PJSIP/7001-00000001".
+_UNIQUE_SUFFIX = re.compile(r"-\d{6,}$")
+
+
+def base_channel(name: str) -> str:
+    """Return the channel name without its trailing uniqueid."""
+
+    return _UNIQUE_SUFFIX.sub("", name or "")
+
+
+@dataclass
+class DetectionRow:
+    """One row of the detection table."""
+
+    channel: str
+    crmid: int
+    direction: Optional[str] = None
+    member_id: Optional[int] = None
+    enabled: bool = True
+
+
+class DetectionTable:
+    """In-memory cache of the detection table with channel matching."""
+
+    def __init__(self, cfg: AppConfig, log: logging.Logger) -> None:
+        self.cfg = cfg
+        self.log = log
+        self.rows: List[DetectionRow] = []
+        self.columns: Dict[str, str] = {}
+        self._loaded_at: float = 0.0
+
+    # ------------------------------------------------------------------ SQL
+
+    @property
+    def _qualified_table(self) -> str:
+        db = self.cfg.mysql.database.replace("`", "")
+        table = self.cfg.mysql.table.replace("`", "")
+        return f"`{db}`.`{table}`"
+
+    def _connect(self):
+        return pymysql.connect(
+            host=self.cfg.mysql.host,
+            port=self.cfg.mysql.port,
+            user=self.cfg.mysql.user,
+            password=self.cfg.mysql.password,
+            database=self.cfg.mysql.database,
+            charset=self.cfg.mysql.charset,
+            connect_timeout=self.cfg.mysql.connect_timeout,
+            cursorclass=pymysql.cursors.DictCursor,
+            autocommit=True,
+        )
+
+    def _detect_columns(self, cursor) -> Dict[str, str]:
+        """Return {logical_name: real_column} for the optional columns."""
+
+        cursor.execute(
+            """
+            SELECT COLUMN_NAME FROM information_schema.COLUMNS
+            WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s
+            """,
+            (self.cfg.mysql.database, self.cfg.mysql.table),
+        )
+        available = {row["COLUMN_NAME"].lower() for row in cursor.fetchall()}
+        found: Dict[str, str] = {}
+
+        wanted = {
+            "direction": (
+                self.cfg.detection.direction_column,
+                self.cfg.detection.direction_candidates,
+            ),
+            "member_id": (
+                self.cfg.detection.member_id_column,
+                self.cfg.detection.member_id_candidates,
+            ),
+            "enabled": (
+                self.cfg.detection.enabled_column,
+                self.cfg.detection.enabled_candidates,
+            ),
+        }
+        for logical, (explicit, candidates) in wanted.items():
+            if explicit:
+                if explicit.lower() in available:
+                    found[logical] = explicit
+                else:
+                    self.log.warning(
+                        "detection table has no column %r (configured as %s.%s.%s)",
+                        explicit,
+                        self.cfg.mysql.database,
+                        self.cfg.mysql.table,
+                        explicit,
+                    )
+                continue
+            for candidate in candidates:
+                if candidate.lower() in available:
+                    found[logical] = candidate
+                    break
+        return found
+
+    def reload(self) -> int:
+        """Reload the table. Returns the number of usable rows."""
+
+        detection = self.cfg.detection
+        channel_col = detection.channel_column
+        crmid_col = detection.crmid_column
+
+        with self._connect() as conn:
+            with conn.cursor() as cursor:
+                self.columns = self._detect_columns(cursor)
+
+                select = [f"`{channel_col}`", f"`{crmid_col}`"]
+                for logical in ("direction", "member_id", "enabled"):
+                    column = self.columns.get(logical)
+                    if column:
+                        select.append(f"`{column}`")
+
+                sql = (
+                    f"SELECT {', '.join(select)} FROM {self._qualified_table}"
+                )
+                self.log.debug("detection query: %s", sql)
+                cursor.execute(sql)
+                records = cursor.fetchall()
+
+        rows: List[DetectionRow] = []
+        for record in records:
+            channel = record.get(channel_col)
+            crmid = record.get(crmid_col)
+            if channel is None or crmid is None:
+                continue
+            try:
+                crmid_int = int(crmid)
+            except (TypeError, ValueError):
+                self.log.warning("non numeric %s=%r, row skipped", crmid_col, crmid)
+                continue
+
+            direction = None
+            raw_direction = record.get(self.columns.get("direction", ""))
+            if raw_direction:
+                direction = str(raw_direction).strip().upper() or None
+                if direction not in ("IN", "OUT"):
+                    direction = None
+
+            member_id = None
+            raw_member = record.get(self.columns.get("member_id", ""))
+            if raw_member is not None:
+                try:
+                    member_id = int(raw_member)
+                except (TypeError, ValueError):
+                    member_id = None
+
+            enabled = True
+            raw_enabled = record.get(self.columns.get("enabled", ""))
+            if raw_enabled is not None:
+                enabled = str(raw_enabled).strip().lower() not in (
+                    "0",
+                    "false",
+                    "no",
+                    "off",
+                    "disabled",
+                )
+
+            rows.append(
+                DetectionRow(
+                    channel=str(channel).strip(),
+                    crmid=crmid_int,
+                    direction=direction,
+                    member_id=member_id,
+                    enabled=enabled,
+                )
+            )
+
+        self.rows = [row for row in rows if row.enabled]
+        self._loaded_at = time.time()
+        self.log.info(
+            "detection table %s loaded: %d row(s) (optional columns: %s)",
+            self._qualified_table,
+            len(self.rows),
+            ", ".join(f"{k}={v}" for k, v in sorted(self.columns.items())) or "none",
+        )
+        return len(self.rows)
+
+    def reload_if_due(self) -> None:
+        """Reload when the configured interval has elapsed."""
+
+        interval = max(5, self.cfg.detection.reload_interval)
+        if time.time() - self._loaded_at < interval:
+            return
+        try:
+            self.reload()
+        except Exception as exc:  # keep the old cache on failure
+            self.log.error("detection table reload failed: %s", exc)
+
+    # -------------------------------------------------------------- matching
+
+    def match(self, channel_name: str) -> Optional[DetectionRow]:
+        """Find the detection row that owns ``channel_name``."""
+
+        if not channel_name or not self.rows:
+            return None
+
+        channel = channel_name.strip()
+        base = base_channel(channel)
+        mode = self.cfg.detection.match_mode
+
+        if mode in ("auto", "exact"):
+            for row in self.rows:
+                if row.channel == channel:
+                    return row
+
+        if mode in ("auto", "base"):
+            for row in self.rows:
+                if base_channel(row.channel) == base:
+                    return row
+
+        if mode in ("auto", "glob"):
+            for row in self.rows:
+                if fnmatch.fnmatch(channel, row.channel):
+                    return row
+                if fnmatch.fnmatch(base, base_channel(row.channel)):
+                    return row
+
+        return None

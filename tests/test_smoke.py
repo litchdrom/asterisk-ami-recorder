@@ -1,0 +1,727 @@
+"""Smoke tests for the MANGO OFFICE recorder.
+
+Run with:  python -m pytest tests/test_smoke.py
+or simply: python tests/test_smoke.py
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import struct
+import sys
+import tempfile
+import wave
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from panoramisk.message import Message
+
+from mango_recorder import audio
+from mango_recorder.config import AppConfig
+from mango_recorder.detection import DetectionRow, DetectionTable
+from mango_recorder.mango_api import CallMeta, UploadResult
+from mango_recorder.service import RecorderService
+
+LOG = logging.getLogger("test")
+
+
+def _header(message, key: str, default: str = "") -> str:
+    value = message.get(key, default)
+    if value is None:
+        return default
+    return str(value)
+
+
+def _config(directory: Path) -> AppConfig:
+    cfg = AppConfig()
+    cfg.mysql.user = "test"
+    cfg.mysql.password = "test"
+    cfg.mango.api_key = "key"
+    cfg.mango.api_salt = "salt"
+    cfg.recording.directory = str(directory)
+    cfg.audit_log = str(directory / "audit.jsonl")
+    cfg.recording.wait_for_file_seconds = 5
+    cfg.recording.min_duration_seconds = 0.0  # the fixtures are very short
+    cfg.calls.enabled = False  # the tests do not touch MySQL
+    return cfg
+
+
+class FakeManager:
+    """Stand-in for panoramisk.Manager."""
+
+    def __init__(self) -> None:
+        self.actions = []
+
+    def register_event(self, *args, **kwargs):
+        return None
+
+    def connect(self, *args, **kwargs):
+        return None
+
+    def close(self):
+        return None
+
+    async def send_action(self, action):
+        self.actions.append(dict(action))
+        return Message({"Response": "Success", "Message": "Started"})
+
+
+def test_raw_to_wav() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        raw = Path(tmp) / "call.raw"
+        frames = b"".join(struct.pack("<hh", i * 100, -i * 100) for i in range(100))
+        raw.write_bytes(frames)
+        wav = Path(tmp) / "call.wav"
+
+        info = audio.raw_to_wav(raw, wav, sample_rate=8000, channels=2, sample_width=2)
+        assert info.channels == 2 and info.sample_width == 2
+        assert info.sample_rate == 8000 and info.frames == 100
+        with wave.open(str(wav), "rb") as handle:
+            assert handle.readframes(100) == frames
+    print("ok  raw_to_wav")
+
+
+def test_merge_stereo() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        rx = Path(tmp) / "rx.wav"
+        tx = Path(tmp) / "tx.wav"
+
+        def write_mono(path: Path, values) -> None:
+            with wave.open(str(path), "wb") as handle:
+                handle.setnchannels(1)
+                handle.setsampwidth(2)
+                handle.setframerate(8000)
+                handle.writeframes(b"".join(struct.pack("<h", v) for v in values))
+
+        write_mono(rx, [1, 2, 3, 4, 5])
+        write_mono(tx, [10, 20, 30, 40, 50])
+
+        out = Path(tmp) / "stereo.wav"
+        info = audio.merge_stereo(rx, tx, out, rx_first=True)
+        assert info.channels == 2 and info.frames == 5
+        with wave.open(str(out), "rb") as handle:
+            values = struct.unpack("<10h", handle.readframes(5))
+        assert values == (1, 10, 2, 20, 3, 30, 4, 40, 5, 50), values
+
+        swapped = Path(tmp) / "swapped.wav"
+        audio.merge_stereo(rx, tx, swapped, rx_first=False)
+        with wave.open(str(swapped), "rb") as handle:
+            values = struct.unpack("<10h", handle.readframes(5))
+        assert values == (10, 1, 20, 2, 30, 3, 40, 4, 50, 5), values
+    print("ok  merge_stereo")
+
+
+def test_channel_matching() -> None:
+    cfg = _config(Path("."))
+    table = DetectionTable(cfg, LOG)
+    table.rows = [
+        DetectionRow(channel="PJSIP/7001", crmid=11),
+        DetectionRow(channel="Local/8001@detection", crmid=22),
+        DetectionRow(channel="PJSIP/trunk-*", crmid=33),
+    ]
+
+    assert table.match("PJSIP/7001-00000001").crmid == 11
+    assert table.match("PJSIP/7001-00000002").crmid == 11
+    assert table.match("Local/8001@detection-00000001").crmid == 22
+    assert table.match("PJSIP/trunk-00000009").crmid == 33
+    assert table.match("PJSIP/9999-00000001") is None
+    print("ok  channel matching")
+
+
+def test_payload() -> None:
+    from datetime import datetime, timezone
+
+    meta = CallMeta(
+        crmid=4242,
+        direction="OUT",
+        from_number="7001",
+        to_number="375291234567",
+        created_utc=datetime(2026, 12, 1, 21, 39, 58, tzinfo=timezone.utc),
+        member_channel=-1,
+        diarization=False,
+    )
+    payload = meta.to_payload("user_id")
+    assert payload["user_id"] == 4242
+    assert payload["direction"] == "OUT"
+    assert payload["created"] == "2026-12-01 21:39:58"
+    assert payload["member_channel"] == -1
+    assert payload["diarization"] is False
+    assert "from" in payload and "to" in payload
+    print("ok  mango payload")
+
+
+def test_service_flow() -> None:
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            cfg = _config(directory)
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [DetectionRow(channel="PJSIP/7001", crmid=11)]
+
+            uploads = []
+
+            def fake_upload(path, meta=None, payload=None, json_body=None):
+                wav = Path(path)
+                # the file must still exist while it is uploaded
+                assert wav.exists(), "the WAV must exist at upload time"
+                assert wav.suffix == ".wav"
+                assert len(wav.name) <= 64 and wav.name.isascii()
+                with wave.open(str(wav), "rb") as handle:
+                    assert handle.getnchannels() == 2
+                    values = struct.unpack("<16h", handle.readframes(8))
+                assert values == (1, 10, 2, 20, 3, 30, 4, 40, 5, 50, 6, 60, 7, 70, 8, 80)
+                uploads.append((wav, json_body))
+                return UploadResult(ok=True, result_code=1000, request_id=4242)
+
+            service.mango.upload = fake_upload  # type: ignore[assignment]
+
+            await service.on_event(
+                service.manager,
+                Message(
+                    {
+                        "Event": "Newchannel",
+                        "Channel": "PJSIP/7001-00000001",
+                        "CallerIDNum": "7001",
+                        "ConnectedLineNum": "375291234567",
+                        "Uniqueid": "1699999999.7",
+                    }
+                ),
+            )
+            assert "PJSIP/7001-00000001" in service.sessions
+
+            await service.on_event(
+                service.manager,
+                Message(
+                    {
+                        "Event": "Newstate",
+                        "Channel": "PJSIP/7001-00000001",
+                        "ChannelState": "4",
+                        "ChannelStateDesc": "Up",
+                    }
+                ),
+            )
+            await asyncio.sleep(0)
+
+            actions = service.manager.actions
+            assert len(actions) == 1, actions
+            action = actions[0]
+            assert action["Action"] == "MixMonitor"
+            assert action["Channel"] == "PJSIP/7001-00000001"
+            assert "r(" in action["Options"] and "t(" in action["Options"]
+            assert action["Options"].startswith("r(mango_11_")
+
+            await service.on_event(
+                service.manager,
+                Message(
+                    {
+                        "Event": "Dial",
+                        "Source": "PJSIP/7001-00000001",
+                        "Destination": "PJSIP/trunk-00000003",
+                        "CallerIDNum": "7001",
+                        "ConnectedLineNum": "375291234567",
+                        "SubEvent": "Begin",
+                    }
+                ),
+            )
+            session = service.sessions["PJSIP/7001-00000001"]
+            assert session.dial_direction == "OUT"
+            assert session.from_number == "7001"
+            assert session.to_number == "375291234567"
+
+            # Asterisk writes the two mono files
+            base = "mango_11_16999999997"
+
+            def write_mono(path: Path, values) -> None:
+                with wave.open(str(path), "wb") as handle:
+                    handle.setnchannels(1)
+                    handle.setsampwidth(2)
+                    handle.setframerate(8000)
+                    handle.writeframes(
+                        b"".join(struct.pack("<h", v) for v in values)
+                    )
+
+            write_mono(directory / f"{base}-rx.wav", [1, 2, 3, 4, 5, 6, 7, 8])
+            write_mono(directory / f"{base}-tx.wav", [10, 20, 30, 40, 50, 60, 70, 80])
+
+            await service.on_event(
+                service.manager,
+                Message(
+                    {
+                        "Event": "Hangup",
+                        "Channel": "PJSIP/7001-00000001",
+                        "Cause": "0",
+                        "Uniqueid": "1699999999.7",
+                    }
+                ),
+            )
+            if service._tasks:
+                await asyncio.gather(*list(service._tasks), return_exceptions=True)
+
+            assert len(uploads) == 1, uploads
+            wav_path, json_body = uploads[0]
+            payload = json.loads(json_body)
+            assert payload["user_id"] == 11
+            assert payload["direction"] == "OUT"
+            assert payload["from"] == "7001"
+            assert payload["to"] == "375291234567"
+            assert payload["member_channel"] == -1  # employee_side = tx -> second track
+            assert payload["diarization"] is False
+
+            # debug mode off -> the files are gone
+            assert not wav_path.exists()
+            assert not (directory / f"{base}-rx.wav").exists()
+            assert not (directory / f"{base}-tx.wav").exists()
+
+            audit = (directory / "audit.jsonl").read_text(encoding="utf-8").strip()
+            assert '"direction": "OUT"' in audit
+            assert '"request_id": 4242' in audit
+            assert '"member_channel": -1' in audit
+
+    asyncio.run(scenario())
+    print("ok  service flow")
+
+
+def test_panoramisk_dispatch_contract() -> None:
+    """The real Panoramisk Manager must accept our callback signature."""
+
+    async def scenario() -> None:
+        from panoramisk import Manager
+
+        # the Manager must know the loop, exactly like RecorderService does
+        manager = Manager(loop=asyncio.get_running_loop())
+        seen = []
+
+        async def callback(mgr, message):
+            seen.append(_header(message, "Event"))
+
+        manager.register_event("*", callback)
+        manager.dispatch(Message({"Event": "Newchannel", "Channel": "PJSIP/1-00000001"}))
+        await asyncio.sleep(0)
+        assert seen == ["Newchannel"], seen
+
+    asyncio.run(scenario())
+    print("ok  panoramisk dispatch")
+
+
+def test_service_flow_interleave() -> None:
+    """recording.mode = interleave: MixMonitor 'D' -> .raw -> stereo WAV."""
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            cfg = _config(directory)
+            cfg.recording.mode = "interleave"
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [DetectionRow(channel="PJSIP/7001", crmid=11)]
+
+            uploads = []
+
+            def fake_upload(path, meta=None, payload=None, json_body=None):
+                wav = Path(path)
+                assert wav.exists()
+                with wave.open(str(wav), "rb") as handle:
+                    assert handle.getnchannels() == 2
+                    assert handle.getframerate() == 8000
+                    values = struct.unpack("<8h", handle.readframes(4))
+                assert values == (1, 10, 2, 20, 3, 30, 4, 40), values
+                uploads.append((wav, json_body))
+                return UploadResult(ok=True, result_code=1000, request_id=7)
+
+            service.mango.upload = fake_upload  # type: ignore[assignment]
+
+            await service.on_event(
+                service.manager,
+                Message(
+                    {
+                        "Event": "Newchannel",
+                        "Channel": "PJSIP/7001-00000001",
+                        "CallerIDNum": "7001",
+                        "ConnectedLineNum": "375291234567",
+                        "Uniqueid": "1699999999.7",
+                    }
+                ),
+            )
+            await service.on_event(
+                service.manager,
+                Message(
+                    {
+                        "Event": "Newstate",
+                        "Channel": "PJSIP/7001-00000001",
+                        "ChannelState": "4",
+                    }
+                ),
+            )
+            await asyncio.sleep(0)
+
+            action = service.manager.actions[0]
+            assert action["Action"] == "MixMonitor"
+            assert action["File"].endswith(".raw"), action
+            assert action["Options"] == "D", action
+
+            raw_name = action["File"]
+            (directory / raw_name).write_bytes(
+                b"".join(
+                    struct.pack("<hh", rx, tx)
+                    for rx, tx in ((1, 10), (2, 20), (3, 30), (4, 40))
+                )
+            )
+
+            await service.on_event(
+                service.manager,
+                Message(
+                    {
+                        "Event": "Dial",
+                        "Source": "PJSIP/7001-00000001",
+                        "Destination": "PJSIP/trunk-00000003",
+                        "CallerIDNum": "7001",
+                        "ConnectedLineNum": "375291234567",
+                        "SubEvent": "Begin",
+                    }
+                ),
+            )
+            await service.on_event(
+                service.manager,
+                Message({"Event": "Hangup", "Channel": "PJSIP/7001-00000001", "Cause": "0"}),
+            )
+            if service._tasks:
+                await asyncio.gather(*list(service._tasks), return_exceptions=True)
+
+            assert len(uploads) == 1, uploads
+            assert json.loads(uploads[0][1])["direction"] == "OUT"
+            assert not uploads[0][0].exists()
+            assert not (directory / raw_name).exists()
+
+    asyncio.run(scenario())
+    print("ok  service flow (interleave)")
+
+
+def test_direction_origin_rule() -> None:
+    """An inbound call through a Local channel must resolve to IN."""
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _config(Path(tmp))
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [DetectionRow(channel="Local/8001@detection", crmid=22)]
+
+            # the trunk that received the call from the network
+            await service.on_event(
+                service.manager,
+                Message(
+                    {
+                        "Event": "Newchannel",
+                        "Channel": "SIP/trunk-00000009",
+                        "CallerIDNum": "375298765432",
+                        "Uniqueid": "1699999999.1",
+                    }
+                ),
+            )
+            # the Local channel of the detection
+            await service.on_event(
+                service.manager,
+                Message(
+                    {
+                        "Event": "Newchannel",
+                        "Channel": "Local/8001@detection-00000001",
+                        "CallerIDNum": "375298765432",
+                        "Uniqueid": "1699999999.2",
+                    }
+                ),
+            )
+            # the trunk dialled into the Local channel
+            await service.on_event(
+                service.manager,
+                Message(
+                    {
+                        "Event": "Dial",
+                        "Source": "SIP/trunk-00000009",
+                        "Destination": "Local/8001@detection-00000001",
+                        "CallerIDNum": "375298765432",
+                        "ConnectedLineNum": "8001",
+                        "SubEvent": "Begin",
+                    }
+                ),
+            )
+            # the other half of the Local pair dialled the agent
+            await service.on_event(
+                service.manager,
+                Message(
+                    {
+                        "Event": "Dial",
+                        "Source": "Local/8001@detection-00000002",
+                        "Destination": "PJSIP/7001-00000005",
+                        "CallerIDNum": "8001",
+                        "ConnectedLineNum": "7001",
+                        "SubEvent": "Begin",
+                    }
+                ),
+            )
+
+            session = service.sessions["Local/8001@detection-00000001"]
+            direction, source = service._resolve_direction(session)
+            assert direction == "IN", (direction, source)
+            assert source == "ami:origin:network", source
+
+            from_number, to_number = service._resolve_numbers(session)
+            assert from_number == "375298765432", from_number
+            assert to_number == "7001", to_number
+
+    asyncio.run(scenario())
+    print("ok  direction (origin rule)")
+
+
+class FakeCursor:
+    def __init__(self, connection):
+        self.connection = connection
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def execute(self, sql, args=()):
+        self.connection.statements.append((" ".join(sql.split()), args))
+        if sql.strip().upper().startswith("INSERT"):
+            self.connection.lastrowid = 42
+        self.connection.result = self.connection.rows
+
+    def fetchall(self):
+        return self.connection.result or []
+
+    @property
+    def lastrowid(self):
+        return self.connection.lastrowid
+
+
+class FakeConnection:
+    def __init__(self, rows=None):
+        self.statements = []
+        self.rows = rows
+        self.result = None
+        self.lastrowid = 0
+        self.closed = False
+
+    def cursor(self):
+        return FakeCursor(self)
+
+    def close(self):
+        self.closed = True
+
+
+def test_calls_store() -> None:
+    """The calls table: insert, finish and pick up the failed calls."""
+
+    from datetime import datetime, timezone
+
+    from mango_recorder.calls import CallStore
+    from mango_recorder.mango_api import MangoClient
+
+    class Row:
+        crmid = 11
+        member_id = None
+
+    class Session:
+        channel = "PJSIP/7001-00000001"
+        uniqueid = "1699999999.7"
+        row = Row()
+        started_at = datetime(2026, 12, 1, 21, 39, 58, tzinfo=timezone.utc)
+        stopped_at = datetime(2026, 12, 1, 21, 40, 11, tzinfo=timezone.utc)
+        duration = 13.0
+        direction_source = "ami:origin:internal"
+
+    cfg = _config(Path("."))
+    cfg.calls.enabled = True
+    connection = FakeConnection()
+    store = CallStore(cfg, LOG, connect=lambda: connection)
+
+    assert store.check() is True
+
+    meta = CallMeta(
+        crmid=11,
+        direction="OUT",
+        from_number="7001",
+        to_number="375291234567",
+        created_utc=Session.started_at,
+        member_channel=-1,
+    )
+    client = MangoClient(cfg.mango, LOG)
+    json_body = client.serialize(meta.to_payload("user_id"))
+
+    call_id = store.create(Session(), meta, json_body, "mango_11_16999999997.wav")
+    assert call_id == 42, call_id
+    insert = [s for s in connection.statements if s[0].upper().startswith("INSERT")]
+    assert len(insert) == 1
+    assert "`asterisk`.`detectionm_calls`" in insert[0][0]
+    assert insert[0][1][2] == 11  # crmid
+    assert insert[0][1][12] == "pending"  # status
+    assert insert[0][1][11] == "mango_11_16999999997.wav"  # wav_file
+    assert insert[0][1][13] == json_body  # the exact signed body
+
+    store.finish(call_id, UploadResult(ok=True, result_code=1000, request_id=4242))
+    update = [s for s in connection.statements if s[0].upper().startswith("UPDATE")]
+    assert len(update) == 1
+    assert update[0][1][0] == "done"
+    assert update[0][1][2] == 4242  # request_id
+
+    # a failed call is picked up again
+    connection.rows = [
+        {
+            "id": 43,
+            "channel": "PJSIP/7001-00000002",
+            "wav_file": "mango_11_16999999998.wav",
+            "attempts": 1,
+            "payload": '{"user_id": 11, "direction": "OUT"}',
+        }
+    ]
+    pending = store.pending()
+    assert len(pending) == 1
+    assert pending[0].id == 43
+    assert pending[0].payload == '{"user_id": 11, "direction": "OUT"}'
+    print("ok  calls store")
+
+
+def test_mango_signature() -> None:
+    """sign = sha256(vpbx_api_key + json + vpbx_api_salt)."""
+
+    import hashlib
+
+    from mango_recorder.mango_api import MangoClient
+
+    cfg = _config(Path("."))
+    cfg.mango.api_key = "5f4dcc3b5aa765d61d8327deb882cf99"
+    cfg.mango.api_salt = "0987654321asdfgh"
+    cfg.mango.sign = ""
+    client = MangoClient(cfg.mango, LOG)
+
+    payload = {"user_id": 11, "direction": "OUT", "from": "7001"}
+    body = client.serialize(payload)
+    assert body == '{"user_id":11,"direction":"OUT","from":"7001"}', body
+
+    expected = hashlib.sha256(
+        (cfg.mango.api_key + body + cfg.mango.api_salt).encode("utf-8")
+    ).hexdigest()
+    assert client.sign(body) == expected
+    assert len(client.sign(body)) == 64
+
+    # a static signature overrides the calculation
+    cfg.mango.sign = "static"
+    assert client.sign(body) == "static"
+    print("ok  mango signature")
+
+
+def test_multipart_signature_roundtrip() -> None:
+    """The sign must match the json that is really transmitted."""
+
+    import hashlib
+    import threading
+    from email.parser import BytesParser
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from mango_recorder.mango_api import MangoClient
+
+    captured = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802 - http.server API
+            length = int(self.headers["Content-Length"])
+            captured["content_type"] = self.headers["Content-Type"]
+            captured["body"] = self.rfile.read(length)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"result":1000,"request_id":99}')
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+
+    cfg = _config(Path("."))
+    cfg.mango.url = f"http://127.0.0.1:{port}/vpbx/offline_record/recognize"
+    cfg.mango.api_key = "KEY"
+    cfg.mango.api_salt = "SALT"
+    client = MangoClient(cfg.mango, LOG)
+
+    meta = CallMeta(
+        crmid=11,
+        direction="OUT",
+        from_number="7001",
+        to_number="375291234567",
+        created_utc=datetime(2026, 12, 1, 21, 39, 58, tzinfo=timezone.utc),
+        member_channel=-1,
+    )
+
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            wav = Path(tmp) / "mango_11_16999999997.wav"
+            with wave.open(str(wav), "wb") as handle:
+                handle.setnchannels(2)
+                handle.setsampwidth(2)
+                handle.setframerate(8000)
+                handle.writeframes(b"\x00\x00" * 32)
+            result = client.upload(wav, meta=meta)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert result.ok and result.result_code == 1000 and result.request_id == 99
+
+    # parse the multipart body the way the server would
+    raw = (
+        f"Content-Type: {captured['content_type']}\r\n\r\n".encode()
+        + captured["body"]
+    )
+    message = BytesParser().parsebytes(raw)
+    fields = {}
+    filenames = {}
+    for part in message.walk():
+        if part.get_content_maintype() == "multipart":
+            continue
+        name = part.get_param("name", header="content-disposition")
+        if name:
+            fields[name] = part.get_payload(decode=True)
+            filenames[name] = part.get_filename()
+
+    assert set(fields) == {"vpbx_api_key", "sign", "json", "file"}, sorted(fields)
+    assert fields["vpbx_api_key"] == b"KEY"
+
+    json_field = fields["json"].decode("utf-8")
+    expected = hashlib.sha256(
+        ("KEY" + json_field + "SALT").encode("utf-8")
+    ).hexdigest()
+    assert fields["sign"].decode("utf-8") == expected
+    assert json.loads(json_field)["user_id"] == 11
+    assert filenames["file"] == "mango_11_16999999997.wav", filenames
+    print("ok  multipart signature roundtrip")
+
+
+def main() -> int:
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    test_raw_to_wav()
+    test_merge_stereo()
+    test_channel_matching()
+    test_payload()
+    test_panoramisk_dispatch_contract()
+    test_direction_origin_rule()
+    test_mango_signature()
+    test_multipart_signature_roundtrip()
+    test_calls_store()
+    test_service_flow()
+    test_service_flow_interleave()
+    print("\nall smoke tests passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

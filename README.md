@@ -1,0 +1,318 @@
+# asterisk-ami-recorder
+
+Records selected Asterisk calls in **stereo (in/out)**, ships them to the
+**MANGO OFFICE** offline recognition API and removes the files from disk.
+
+The service talks to Asterisk through **AMI** using
+[Panoramisk](https://github.com/gawel/panoramisk). No dialplan change is
+required: the recorder uses the AMI **`MixMonitor` action** (Asterisk 11.0.0
+and newer) to attach a recorder to a channel that is already running.
+
+```
+AMI Newchannel ──► channel matches asterisk.detectionm ──► call session opened
+        │
+        ├─ Newstate(Up) / Dial(Answer) / Bridge ──► AMI MixMonitor on the channel
+        │                                                 (stereo: r()+t() or D)
+        ├─ Hangup ──► convert to a stereo WAV ──► POST /vpbx/offline_record/recognize
+        │                                                 └─► delete the files
+        └─ audit.jsonl: start/stop time, direction, described channel (a/b), result
+```
+
+## 1. Requirements
+
+| Where | What |
+|---|---|
+| Asterisk | 11.0.0 or newer, with the `MixMonitor` AMI action (`manager show command MixMonitor` → `[Privilege] system,all`) |
+| AMI | a manager user with the **system** or **all** privilege — the `MixMonitor` action requires it — and read access to the events |
+| MySQL | read access to `asterisk`.`detectionm` (`channel`, `crmid`) and write access to `asterisk`.`detectionm_calls` |
+| Python | 3.9+ on the Asterisk host (3.11 recommended) |
+| MANGO OFFICE | the "Речевая аналитика / Распознавание разговоров / Офлайн-скоринг" services enabled and an API key + sign |
+
+Check the AMI action first:
+
+```console
+asterisk -rx "manager show command MixMonitor"
+asterisk -rx "ami show user mango"      # privileges / read
+```
+
+`manager.conf`:
+
+```ini
+[mango]
+secret = <strong password>
+deny   = all
+allow  = system,all      ; the MixMonitor action needs system or all
+read   = system,all
+```
+
+The schema is in [`sql/create_tables.sql`](sql/create_tables.sql):
+
+```console
+mysql -u root -p < sql/create_tables.sql
+```
+
+## 2. Install
+
+```console
+cd /opt/asterisk-ami-recorder
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+cp config.example.yaml config.yaml
+$EDITOR config.yaml                     # secrets come from the environment
+```
+
+Secrets are **not** stored in `config.yaml`. Every value may reference an
+environment variable (`${VAR}`) or an environment variable with a fallback
+(`${VAR:-default}`):
+
+```console
+export AMI_USERNAME=mango AMI_SECRET=... \
+       MYSQL_USER=mango MYSQL_PASSWORD=... \
+       MANGO_API_KEY=... MANGO_API_SALT=...
+```
+
+### systemd
+
+```ini
+[Unit]
+Description=Asterisk to MANGO OFFICE recorder
+After=network.target asterisk.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/asterisk-ami-recorder
+EnvironmentFile=/etc/asterisk-ami-recorder.env
+ExecStart=/opt/asterisk-ami-recorder/.venv/bin/python -m mango_recorder --config config.yaml
+Restart=always
+RestartSec=5
+User=asterisk
+Group=asterisk
+
+[Install]
+WantedBy=multi-user.target
+```
+
+The service user must be able to **read and delete** the recordings in the
+Asterisk monitor directory:
+
+```console
+chgrp -R asterisk /var/spool/asterisk/monitor
+chmod 750 /var/spool/asterisk/monitor
+```
+
+## 3. Configuration
+
+`config.example.yaml` documents every option. The important ones:
+
+| Option | Meaning |
+|---|---|
+| `detection.database` / `detection.table` | `asterisk` / `detectionm` |
+| `detection.channel_column` / `crmid_column` | `channel` / `crmid` |
+| `detection.direction_column`, `member_id_column`, `enabled_column` | left empty → auto-detected in `information_schema` |
+| `detection.match_mode` | `auto` = exact, then base name (`PJSIP/7001` matches `PJSIP/7001-00000001`), then glob (`PJSIP/7001*`) |
+| `detection.default_direction` | fallback when the AMI events do not reveal the direction |
+| `recording.directory` | Asterisk monitor spool directory |
+| `recording.mode` | `split` (r/t files → stereo WAV) or `interleave` (`.raw` with `D` → stereo WAV) |
+| `recording.start_on` | `answered` (default) or `created` |
+| `recording.stereo_order` | `rx_tx` → track 1 = what the described channel **hears**, track 2 = what it **says** |
+| `recording.keep_files` | **debug switch**: `true` keeps the WAV and the source files |
+| `mango.id_field` | `user_id` (subscriber id) or `member_id` (deprecated) |
+| `mango.employee_side` | which track holds the employee: `tx` (it speaks) or `rx` (it hears) |
+| `mango.member_channel` | `auto` (derived from `employee_side`), or `1` / `-1` |
+| `mango.diarization` | `false` for a stereo file, `true` for a single channel file |
+
+### Direction, `from` and `to`
+
+The direction is resolved in this order:
+
+1. **A `direction` column in the detection table** (auto-detected) wins.
+2. **`detection.direction_rule`** decides how the AMI events are used:
+   * `origin` (default) — the `Dial` events build the call graph, both halves
+     of a `Local/` pair count as **one** leg, and the call is followed
+     *upstream* to the leg it came from. If that leg matches
+     `detection.network_channel_patterns` the call came **IN** from the
+     network, otherwise it was placed **OUT** by an internal extension.
+     This matters because a `Local/` channel is never the outer leg of a
+     call: its own `Dial` role would always say "IN".
+   * `dial` — simple rule: the described channel is the `Dial` `Source` →
+     **OUT**, it is the `Destination` → **IN**.
+3. **`detection.default_direction`** is used when nothing else is known; the
+   audit record then says `"direction_source": "default"`.
+
+`from` is the caller id of the origin leg, `to` is the connected line of the
+far end of the call (the last leg that does not dial onwards).
+
+The audit record always shows how the answer was reached:
+
+```json
+"direction": "IN", "direction_source": "ami:origin:network",
+"dial_direction": "IN", "origin": "SIP/trunk-00000009"
+```
+
+If `direction_source` says `ami:origin:internal` for a call that was really
+incoming, your trunk endpoints are not named like the default patterns — list
+them in `detection.network_channel_patterns` (e.g. `["SIP/mysite-trunk*"]`).
+
+### Stereo tracks and `member_channel`
+
+`split` mode records two mono files (`r()` = received, `t()` = transmitted) and
+merges them into one stereo WAV. Track order is `recording.stereo_order`.
+
+MANGO expects the **employee channel** of a two channel recording to be `1` or
+`-1`. With `member_channel: auto` the value is derived from
+`mango.employee_side`:
+
+| `employee_side` | track | `member_channel` |
+|---|---|---|
+| `rx` | track 1 (what the channel hears) | `1` |
+| `tx` | track 2 (what the channel says) | `-1` |
+
+Set `mango.member_channel` explicitly (`1` or `-1`) if MANGO uses the opposite
+convention for your installation.
+
+### The calls table
+
+`asterisk`.`detectionm_calls` holds the history of every monitored call. It is
+not only a log — it makes the upload **durable**:
+
+* the call is inserted with `status = 'pending'` **before** the upload, so a
+  crash in between leaves a pending row instead of a lost recording;
+* a failed upload keeps its WAV (`recording.keep_failed_files`) and the
+  recorder retries it every `calls.retry_interval` seconds, up to
+  `calls.max_attempts`;
+* `request_id` is the id of the MANGO recognition job, so the result can be
+  looked up later.
+
+```sql
+SELECT `id`, `started_at`, `stopped_at`, `duration_s`, `channel`, `crmid`,
+       `direction`, `direction_source`, `from_number`, `to_number`,
+       `status`, `mango_result`, `request_id`, `attempts`, `error`
+  FROM `asterisk`.`detectionm_calls`
+ ORDER BY `id` DESC LIMIT 50;
+```
+
+The table is optional: if it does not exist, the recorder logs a warning once
+and keeps working with the JSONL audit log only (`calls.enabled: false` turns
+it off).
+
+## 4. Running and checking
+
+```console
+# configuration, detection table and AMI connection
+.venv/bin/python -m mango_recorder --config config.yaml --check
+
+# what the detection table currently contains
+.venv/bin/python -m mango_recorder --config config.yaml --dump-table
+
+# run it
+.venv/bin/python -m mango_recorder --config config.yaml
+```
+
+While it runs:
+
+```console
+tail -f /var/log/asterisk-ami-recorder/recorder.log
+tail -f /var/log/asterisk-ami-recorder/audit.jsonl
+ls -l /var/spool/asterisk/monitor          # recordings appear here
+asterisk -rx "core show channels"
+```
+
+One audit line per call:
+
+```json
+{"ts":"2026-12-01T21:40:12+00:00","channel":"PJSIP/7001-00000002","peer":"PJSIP/trunk-00000001",
+ "crmid":1234,"direction":"OUT","direction_source":"ami:dial:Begin","from":"7001","to":"375291234567",
+ "start_utc":"2026-12-01T21:39:58+00:00","stop_utc":"2026-12-01T21:40:11+00:00","duration_s":13.0,
+ "stereo":{"order":"rx_tx","employee_side":"tx","member_channel":-1},
+ "upload":{"ok":true,"result":1000,"request_id":174249520,"http_status":200,"error":null}}
+```
+
+## 5. MANGO OFFICE: authentication and limits
+
+### Authentication
+
+Every request to the VPBX API is signed:
+
+```
+sign = sha256(vpbx_api_key + json + vpbx_api_salt)
+```
+
+* `vpbx_api_key` — «Уникальный код вашей АТС» → `mango.api_key`
+* `vpbx_api_salt` — «Ключ для создания подписи» → `mango.api_salt`. It is
+  **never sent**, it only signs the request.
+* `json` — the exact JSON body that is sent in the `json` form field.
+
+Both values are in the personal account: **ВАТС → Интеграции → API коннектор**.
+They are different strings — do not mix them up.
+
+```console
+export MANGO_API_KEY='<Уникальный код вашей АТС>'
+export MANGO_API_SALT='<Ключ для создания подписи>'
+```
+
+The signature is calculated for **every** request (`mango_api.py:118`). The body
+is serialised compactly and ASCII only, exactly like the `json_encode()` of the
+reference PHP implementations, and the very same bytes are hashed and sent.
+The signed body is stored in the calls table, so a retry sends byte for byte
+the same request.
+
+If your installation really uses a fixed signature, put it in `mango.sign` and
+it is sent as is instead of being calculated.
+
+### Limits (checked before the upload)
+
+* WAV, uncompressed; the script always sends a 16 bit PCM WAV
+* ≤ 100 MB, ≤ 30 min, ≥ 10 kB/s, ≥ 128 kbps (8 kHz stereo 16 bit = 256 kbps)
+* the file name is latin and ≤ 64 characters: `mango_<crmid>_<uniqueid>.wav`
+* the result code is evaluated: `1000` = accepted, `3103`/`3104`/`3109`/
+  `3129`/`3300`/`5000`/`5008`/`5228` and HTTP 413 are reported as errors
+* a wrong signature is an authorisation error (HTTP 401/403 or a result code
+  outside the table) — check `mango.api_key` and `mango.api_salt` first
+
+## 6. Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| `this Asterisk does not expose the MixMonitor AMI action` | Asterisk < 11 or the AMI user lacks the privilege |
+| `MixMonitor rejected ... Permission denied` | the `MixMonitor` action needs the `system` or `all` privilege (`manager.conf`: `allow = system,all`) |
+| `recording files not ready` | Asterisk did not flush the file, or the service user cannot read the monitor directory |
+| `upload failed ... 3129` | a mono file was sent; check `recording.mode` and `mango.diarization` |
+| `upload failed ... 3300` | `crmid` is not a known MANGO user/member id |
+| `upload failed ... HTTP 413` | the file is over the 100 MB limit, or the call was longer than 30 min |
+| no recording at all | `start_on: answered` and the channel never reaches state 4 → try `start_on: created` |
+
+## 7. Files
+
+```
+mango_recorder/
+├── config.py      configuration model, ${VAR} expansion, validation
+├── detection.py   detection table: load, auto-detect columns, channel matching
+├── calls.py       calls table: history of the calls, upload state, retries
+├── audio.py       raw -> stereo WAV, r/t -> stereo WAV
+├── mango_api.py   MANGO OFFICE multipart client and result code handling
+├── service.py     AMI event handling, recording trigger, upload, audit log
+└── __main__.py    CLI (--check / --dump-table)
+sql/create_tables.sql   detectionm + detectionm_calls
+scripts/
+├── mango_request.sh      signed request to any VPBX endpoint (curl)
+├── mango_check_sign.py   find out which body a given signature was made of
+└── mango_diagnose.py     step by step check of the MANGO credentials
+tests/test_smoke.py      offline test suite (no Asterisk, no MySQL, no network)
+config.example.yaml      every option, documented
+```
+
+## 8. Tests
+
+The test suite runs offline — it does not need Asterisk, MySQL or MANGO:
+
+```console
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+.venv/bin/python tests/test_smoke.py
+```
+
+It covers the raw → WAV conversion, the r/t → stereo merge, the channel
+matching, the payload and the MANGO signature (including that the bytes that
+are signed are the bytes that go on the wire), the calls store and both
+recording modes.
+

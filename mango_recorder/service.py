@@ -1,0 +1,878 @@
+"""AMI event handling: detect the call, record it, ship it to MANGO OFFICE.
+
+Flow
+----
+1. ``Newchannel`` arrives for a channel that matches a row of
+   ``asterisk`.`detectionm`` -> a call session is opened.
+2. When the channel is answered (``Newstate`` state 4, ``Dial``/``Bridge``
+   event) the AMI ``MixMonitor`` action is used to attach a recorder to the
+   *running* channel.  ``D`` writes one interleaved ``.raw`` file, the
+   ``r()``/``t()`` options write two mono WAV files.
+3. On ``Hangup`` of the detected channel the recording is converted into a
+   stereo WAV, uploaded to MANGO OFFICE and (unless debug mode is on) removed
+   from disk.  Every call is appended to the audit log as JSON lines.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import fnmatch
+import json
+import logging
+import re
+import time
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+from panoramisk import Manager
+
+from . import audio
+from .calls import CallStore
+from .config import AppConfig
+from .detection import DetectionTable, base_channel
+from .mango_api import CallMeta, MangoClient, UploadResult
+
+_SAFE_NAME = re.compile(r"[^A-Za-z0-9_-]")
+_MAX_SESSION_SECONDS = 4 * 3600
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _header(message, key: str, default: str = "") -> str:
+    """Read a header from an AMI message, tolerating lists and missing keys."""
+
+    value = None
+    if hasattr(message, "get"):
+        value = message.get(key, default)
+    if value is None:
+        value = getattr(message, key, default)
+    if value is None:
+        return default
+    if isinstance(value, (list, tuple)):
+        value = value[0] if value else default
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", "replace")
+    return str(value)
+
+
+@dataclass
+class CallSession:
+    """State of one detected call."""
+
+    channel: str
+    row: object
+    created_at: datetime
+    caller_id: str = ""
+    connected_line: str = ""
+    uniqueid: str = ""
+    account_code: str = ""
+    context: str = ""
+    peer: Optional[str] = None
+    direction: Optional[str] = None
+    direction_source: str = ""
+    dial_direction: Optional[str] = None
+    dial_direction_source: str = ""
+    origin: Optional[str] = None
+    from_number: str = ""
+    to_number: str = ""
+    started_at: Optional[datetime] = None
+    stopped_at: Optional[datetime] = None
+    hangup_cause: str = ""
+    recording: bool = False
+    files: Dict[str, str] = field(default_factory=dict)
+    wav_path: Optional[str] = None
+    errors: List[str] = field(default_factory=list)
+
+    @property
+    def duration(self) -> Optional[float]:
+        if not self.started_at or not self.stopped_at:
+            return None
+        return (self.stopped_at - self.started_at).total_seconds()
+
+
+class RecorderService:
+    """The service itself: AMI listener, recorder trigger and uploader."""
+
+    def __init__(self, cfg: AppConfig, log: logging.Logger) -> None:
+        self.cfg = cfg
+        self.log = log
+        self.table = DetectionTable(cfg, log)
+        self.mango = MangoClient(cfg.mango, log)
+        self.store = CallStore(cfg, log)
+        self.manager: Optional[Manager] = None
+        self.sessions: Dict[str, CallSession] = {}
+        self.channel_info: Dict[str, Dict[str, str]] = {}
+        self.leg_direction: Dict[str, Tuple[str, str]] = {}
+        # every Dial edge of the PBX: (source, destination, caller id, connected line)
+        self.dial_edges: List[Tuple[str, str, str, str]] = []
+        self._tasks: set = set()
+
+    # ------------------------------------------------------------- lifecycle
+
+    async def run(self) -> None:
+        loop = asyncio.get_running_loop()
+        self.manager = Manager(
+            host=self.cfg.ami.host,
+            port=self.cfg.ami.port,
+            username=self.cfg.ami.username,
+            secret=self.cfg.ami.secret,
+            ssl=self.cfg.ami.ssl,
+            events=self.cfg.ami.events,
+            ping_interval=self.cfg.ami.ping_interval,
+            reconnect_timeout=self.cfg.ami.reconnect_timeout,
+            loop=loop,
+        )
+        self.manager.register_event("*", self.on_event)
+        self.manager.on_connect = self._on_connect
+        self.manager.on_login = self._on_login
+        self.manager.on_disconnect = self._on_disconnect
+        self.manager.connect(run_forever=False)
+
+        try:
+            count = await asyncio.to_thread(self.table.reload)
+            self.log.info("%d detection row(s) loaded", count)
+        except Exception as exc:
+            self.log.error("cannot load the detection table: %s", exc)
+
+        if self.cfg.calls.enabled:
+            if await asyncio.to_thread(self.store.check):
+                self.log.info("calls table %s is ready", self.store._table)
+            else:
+                self.log.warning(
+                    "the calls table is not available, the uploads cannot be retried"
+                )
+
+        worker = asyncio.ensure_future(self._maintenance_loop())
+        retry_worker = asyncio.ensure_future(self._retry_loop())
+        try:
+            while True:
+                await asyncio.sleep(3600)
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            pass
+        finally:
+            worker.cancel()
+            retry_worker.cancel()
+            await self._drain()
+            if self.manager is not None:
+                self.manager.close()
+
+    def _on_connect(self, manager: Manager) -> None:
+        self.log.info(
+            "AMI socket connected: %s:%s", self.cfg.ami.host, self.cfg.ami.port
+        )
+
+    def _on_login(self, manager: Manager) -> None:
+        self.log.info(
+            "AMI login ok: %s@%s:%s",
+            self.cfg.ami.username,
+            self.cfg.ami.host,
+            self.cfg.ami.port,
+        )
+        self._spawn(self._check_capabilities())
+
+    def _on_disconnect(self, manager: Manager, exc: Exception) -> None:
+        self.log.warning("AMI connection lost: %s", exc)
+
+    async def _check_capabilities(self) -> None:
+        """Warn early when this Asterisk has no MixMonitor AMI action."""
+
+        if self.manager is None:
+            return
+        try:
+            response = await self.manager.send_action({"Action": "ListCommands"})
+        except Exception as exc:
+            self.log.warning("ListCommands failed: %s", exc)
+            return
+        commands = response.get("CommandList") or []
+        if isinstance(commands, str):
+            commands = [commands]
+        names = {str(command).strip().lower() for command in commands}
+        if "mixmonitor" in names:
+            self.log.info("AMI MixMonitor action is available")
+        else:
+            self.log.warning(
+                "this Asterisk does not expose the MixMonitor AMI action - "
+                "recording will not work (Asterisk 11.0.0 or newer is required)"
+            )
+
+    async def _drain(self) -> None:
+        """Finalize the calls that are still open when the service stops."""
+
+        for session in list(self.sessions.values()):
+            self.sessions.pop(session.channel, None)
+            session.stopped_at = session.stopped_at or _utcnow()
+            try:
+                await self._finalize(session)
+            except Exception:
+                self.log.exception("error while finalizing %s", session.channel)
+        if self._tasks:
+            await asyncio.gather(*list(self._tasks), return_exceptions=True)
+
+    # ------------------------------------------------------------- AMI events
+
+    async def on_event(self, manager: Manager, message) -> None:
+        event = _header(message, "Event")
+        try:
+            if event == "Newchannel":
+                self._on_new_channel(message)
+            elif event == "Newstate":
+                self._on_new_state(message)
+            elif event == "Dial":
+                self._on_dial(message)
+            elif event in ("Bridge", "Link", "Unlink"):
+                self._on_bridge(event, message)
+            elif event == "Hangup":
+                self._on_hangup(message)
+        except Exception:
+            self.log.exception("unhandled error while processing AMI event %s", event)
+
+    def _remember_channel(self, channel: str, message) -> None:
+        if not channel:
+            return
+        info = self.channel_info.setdefault(channel, {})
+        for key, header in (
+            ("caller_id", "CallerIDNum"),
+            ("connected_line", "ConnectedLineNum"),
+            ("caller_name", "CallerIDName"),
+        ):
+            value = _header(message, header)
+            if value:
+                info[key] = value
+
+    def _on_new_channel(self, message) -> None:
+        channel = _header(message, "Channel")
+        if not channel:
+            return
+        self._remember_channel(channel, message)
+        self._update_local_peers()
+
+        row = self.table.match(channel)
+        if row is None or channel in self.sessions:
+            return
+
+        info = self.channel_info.get(channel, {})
+        session = CallSession(
+            channel=channel,
+            row=row,
+            created_at=_utcnow(),
+            caller_id=info.get("caller_id", "") or _header(message, "CallerIDNum"),
+            connected_line=info.get("connected_line", "")
+            or _header(message, "ConnectedLineNum"),
+            uniqueid=_header(message, "Uniqueid"),
+            account_code=_header(message, "AccountCode"),
+            context=_header(message, "Context"),
+        )
+        self.sessions[channel] = session
+        self.log.info(
+            "call detected on %s (crmid=%s, caller=%s)",
+            channel,
+            row.crmid,
+            session.caller_id or "?",
+        )
+
+        peer = self._local_peer(channel)
+        if peer:
+            session.peer = peer
+
+        if self.cfg.recording.start_on == "created":
+            self._spawn(self._start_recording(session))
+
+    def _on_new_state(self, message) -> None:
+        channel = _header(message, "Channel")
+        self._remember_channel(channel, message)
+        session = self.sessions.get(channel)
+        if session is None:
+            return
+        state = _header(message, "ChannelState")
+        desc = _header(message, "ChannelStateDesc").lower()
+        if state == "4" or desc == "up":
+            self._spawn(self._start_recording(session))
+
+    def _on_dial(self, message) -> None:
+        source = _header(message, "Source")
+        destination = _header(message, "Destination")
+        caller = _header(message, "CallerIDNum")
+        connected = _header(message, "ConnectedLineNum")
+        sub_event = _header(message, "SubEvent")
+
+        # Remember every Dial edge of the PBX: the direction of the call is
+        # derived from the leg the call came from, and a Local channel is never
+        # that leg (it is only the middle of the call).
+        if source and destination:
+            self.dial_edges.append((source, destination, caller, connected))
+            self.leg_direction[source] = ("OUT", f"dial:{sub_event or 'Begin'}")
+            self.leg_direction[destination] = ("IN", f"dial:{sub_event or 'Begin'}")
+
+        for channel, direction, peer in (
+            (destination, "IN", source),
+            (source, "OUT", destination),
+        ):
+            session = self.sessions.get(channel)
+            if session is None:
+                continue
+            if peer and not session.peer:
+                session.peer = peer
+            if session.dial_direction is None:
+                session.dial_direction = direction
+                session.dial_direction_source = f"ami:dial:{sub_event or 'Begin'}"
+                session.from_number = caller or session.caller_id
+                session.to_number = connected or session.connected_line
+                self.log.info(
+                    "dial role %s for %s (from=%s to=%s)",
+                    direction,
+                    channel,
+                    session.from_number or "?",
+                    session.to_number or "?",
+                )
+            if sub_event.lower() == "answer":
+                self._spawn(self._start_recording(session))
+
+    def _on_bridge(self, event: str, message) -> None:
+        channel1 = _header(message, "Channel1")
+        channel2 = _header(message, "Channel2")
+        if not channel1 or not channel2:
+            return
+        for first, second in ((channel1, channel2), (channel2, channel1)):
+            session = self.sessions.get(first)
+            if session is None:
+                continue
+            if second and not session.peer:
+                session.peer = second
+            self._spawn(self._start_recording(session))
+
+    def _on_hangup(self, message) -> None:
+        channel = _header(message, "Channel")
+        session = self.sessions.pop(channel, None)
+        if session is None:
+            return
+        session.stopped_at = _utcnow()
+        session.hangup_cause = _header(message, "Cause")
+        self.log.info(
+            "call on %s ended (cause %s)", channel, session.hangup_cause or "?"
+        )
+        self._spawn(self._finalize(session))
+
+    # -------------------------------------------------------------- recording
+
+    def _base_name(self, session: CallSession) -> str:
+        unique = _SAFE_NAME.sub("", session.uniqueid or "")
+        if not unique:
+            unique = uuid.uuid4().hex[:12]
+        unique = unique[-12:]
+        prefix = _SAFE_NAME.sub("", self.cfg.recording.filename_prefix) or "mango"
+        return f"{prefix}_{session.row.crmid}_{unique}"[:56]
+
+    async def _start_recording(self, session: CallSession) -> None:
+        """Attach a MixMonitor recorder to the running channel."""
+
+        if session.recording or session.stopped_at or self.manager is None:
+            return
+
+        base = self._base_name(session)
+        options: List[str] = []
+        action: Dict[str, str] = {
+            "Action": "MixMonitor",
+            "Channel": session.channel,
+        }
+
+        if self.cfg.recording.mode == "interleave":
+            raw_name = f"{base}.raw"
+            session.files["raw"] = raw_name
+            action["File"] = raw_name
+            options.append("D")
+        else:
+            rx_name = f"{base}-rx.wav"
+            tx_name = f"{base}-tx.wav"
+            session.files["rx"] = rx_name
+            session.files["tx"] = tx_name
+            options.append(f"r({rx_name})")
+            options.append(f"t({tx_name})")
+
+        if self.cfg.recording.mixmonitor_options:
+            options.append(self.cfg.recording.mixmonitor_options)
+        action["Options"] = ",".join(options)
+
+        try:
+            response = await self.manager.send_action(action)
+        except Exception as exc:
+            self.log.error("MixMonitor action failed for %s: %s", session.channel, exc)
+            session.errors.append(f"mixmonitor exception: {exc}")
+            return
+
+        if getattr(response, "success", False):
+            session.recording = True
+            session.started_at = _utcnow()
+            self.log.info(
+                "recording started on %s -> %s",
+                session.channel,
+                ", ".join(session.files.values()),
+            )
+        else:
+            message = _header(response, "Message") or str(response)
+            self.log.error("MixMonitor rejected for %s: %s", session.channel, message)
+            session.errors.append(f"mixmonitor: {message}")
+
+    # -------------------------------------------------------------- finalize
+
+    async def _finalize(self, session: CallSession) -> None:
+        wav_path: Optional[Path] = None
+        result: Optional[UploadResult] = None
+        call_id: Optional[int] = None
+        keep_wav = False
+        try:
+            directory = Path(self.cfg.recording.directory)
+            sources = [directory / name for name in session.files.values()]
+            if not sources:
+                self.log.warning("no recording was started for %s", session.channel)
+                return
+            if not await self._wait_for_files(sources):
+                self.log.warning(
+                    "recording of %s is not ready after %ds",
+                    session.channel,
+                    self.cfg.recording.wait_for_file_seconds,
+                )
+                session.errors.append("recording files not ready")
+                return
+
+            wav_path = self._build_stereo(session)
+            if wav_path is None:
+                return
+
+            meta = self._build_meta(session)
+            # The exact JSON body is signed and sent, and stored unchanged, so
+            # that a retry sends byte for byte the same request.
+            json_body = self.mango.serialize(meta.to_payload(self.cfg.mango.id_field))
+
+            # The call is stored before the upload: a crash in between leaves a
+            # pending row instead of a lost recording.
+            call_id = await asyncio.to_thread(
+                self.store.create, session, meta, json_body, wav_path.name
+            )
+
+            result = await asyncio.to_thread(
+                self.mango.upload, wav_path, None, None, json_body
+            )
+            if result.ok:
+                self.log.info(
+                    "upload ok for %s (request_id=%s, result=%s)",
+                    session.channel,
+                    result.request_id,
+                    result.result_code,
+                )
+            else:
+                self.log.error(
+                    "upload failed for %s: %s (http %s)",
+                    session.channel,
+                    result.error,
+                    result.http_status,
+                )
+                session.errors.append(f"upload: {result.error}")
+                keep_wav = self.cfg.recording.keep_failed_files
+                if keep_wav:
+                    self.log.info(
+                        "keeping %s for a later retry", wav_path.name
+                    )
+            await asyncio.to_thread(self.store.finish, call_id, result)
+        except Exception as exc:
+            self.log.exception("error while finalizing %s", session.channel)
+            session.errors.append(f"finalize: {exc}")
+            if call_id:
+                await asyncio.to_thread(self.store.finish, call_id, result, str(exc))
+        finally:
+            self._cleanup(session, wav_path, keep_wav=keep_wav)
+            self._audit(session, result, call_id)
+
+    async def _wait_for_files(self, paths: List[Path]) -> bool:
+        """Wait until every recording file exists and stopped growing."""
+
+        deadline = time.monotonic() + self.cfg.recording.wait_for_file_seconds
+        previous: Dict[str, Optional[int]] = {str(path): None for path in paths}
+        while time.monotonic() < deadline:
+            sizes: Dict[str, Optional[int]] = {}
+            for path in paths:
+                sizes[str(path)] = path.stat().st_size if path.exists() else None
+            if all(size is not None for size in sizes.values()):
+                if all(sizes[str(path)] == previous[str(path)] for path in paths):
+                    return True
+            previous = sizes
+            await asyncio.sleep(0.5)
+        return False
+
+    def _build_stereo(self, session: CallSession) -> Optional[Path]:
+        """Convert the MixMonitor output into a stereo WAV."""
+
+        directory = Path(self.cfg.recording.directory)
+        base = self._base_name(session)
+        out_path = directory / f"{base}.wav"
+        rx_first = self.cfg.recording.stereo_order != "tx_rx"
+
+        try:
+            if self.cfg.recording.mode == "interleave":
+                info = audio.raw_to_wav(
+                    directory / session.files["raw"],
+                    out_path,
+                    sample_rate=self.cfg.recording.raw_sample_rate,
+                    channels=2,
+                    sample_width=2,
+                )
+            else:
+                info = audio.merge_stereo(
+                    directory / session.files["rx"],
+                    directory / session.files["tx"],
+                    out_path,
+                    rx_first=rx_first,
+                )
+        except audio.AudioError as exc:
+            self.log.error("cannot build the stereo WAV for %s: %s", session.channel, exc)
+            session.errors.append(str(exc))
+            return None
+
+        if info.duration < self.cfg.recording.min_duration_seconds:
+            self.log.info(
+                "recording of %s is too short (%.2fs), not uploaded",
+                session.channel,
+                info.duration,
+            )
+            session.errors.append("recording too short")
+            return None
+        if info.size_bytes > self.cfg.recording.max_upload_bytes:
+            self.log.error(
+                "recording of %s is %d bytes, over the %d byte limit",
+                session.channel,
+                info.size_bytes,
+                self.cfg.recording.max_upload_bytes,
+            )
+            session.errors.append("recording too large")
+            return None
+
+        session.wav_path = str(out_path)
+        self.log.info(
+            "stereo wav ready: %s (%d frames, %.2fs, %d Hz)",
+            out_path.name,
+            info.frames,
+            info.duration,
+            info.sample_rate,
+        )
+        return out_path
+
+    # ------------------------------------------------------------- direction
+
+    def _leg(self, channel: str) -> str:
+        """Logical leg of a channel: both halves of a Local pair share it."""
+
+        if channel.lower().startswith("local/"):
+            return "local:" + base_channel(channel)
+        return channel
+
+    def _leg_upstream(self, leg: str) -> set:
+        """The legs that dialled this leg."""
+
+        parents = set()
+        for source, destination, _caller, _connected in self.dial_edges:
+            if self._leg(destination) == leg:
+                parents.add(self._leg(source))
+        return parents
+
+    def _find_origin(self, session: CallSession) -> Optional[str]:
+        """Walk the call graph upstream to the leg the call came from."""
+
+        leg = self._leg(session.channel)
+        visited = set()
+        current = leg
+        while current and current not in visited:
+            visited.add(current)
+            parents = self._leg_upstream(current)
+            if not parents:
+                return current
+            current = sorted(parents)[0]
+        return None
+
+    def _origin_is_network(self, origin: str) -> Optional[bool]:
+        """True when the origin leg looks like a network (trunk) channel."""
+
+        if origin.startswith("local:"):
+            return None
+        base = base_channel(origin)
+        for pattern in self.cfg.detection.network_channel_patterns:
+            if fnmatch.fnmatch(origin, pattern) or fnmatch.fnmatch(base, pattern):
+                return True
+        return False
+
+    def _resolve_direction(self, session: CallSession) -> Tuple[str, str]:
+        """Return (direction, source) for the call."""
+
+        row_direction = getattr(session.row, "direction", None)
+        if row_direction:
+            return row_direction, "db"
+
+        if self.cfg.detection.direction_rule == "origin":
+            origin = self._find_origin(session)
+            if origin:
+                session.origin = origin
+                is_network = self._origin_is_network(origin)
+                if is_network is True:
+                    return "IN", "ami:origin:network"
+                if is_network is False:
+                    return "OUT", "ami:origin:internal"
+                self.log.warning(
+                    "the origin of %s is a Local channel, direction is not clear",
+                    session.channel,
+                )
+
+        if session.dial_direction:
+            return session.dial_direction, session.dial_direction_source
+
+        return self.cfg.detection.default_direction.upper(), "default"
+
+    def _terminal_connected(self, session: CallSession) -> Optional[str]:
+        """The connected line of the far end of the call."""
+
+        with_outgoing = {self._leg(source) for source, _, _, _ in self.dial_edges}
+        terminal = None
+        for _source, destination, _caller, connected in self.dial_edges:
+            if self._leg(destination) in with_outgoing:
+                continue
+            if self._leg(destination) == self._leg(session.channel):
+                continue
+            terminal = connected or terminal
+        return terminal
+
+    def _resolve_numbers(self, session: CallSession) -> Tuple[str, str]:
+        """Return (from, to) for the call."""
+
+        from_number = session.from_number or ""
+        to_number = session.to_number or ""
+
+        origin = session.origin
+        if origin and not origin.startswith("local:"):
+            origin_info = self.channel_info.get(origin, {})
+            if origin_info.get("caller_id"):
+                from_number = origin_info["caller_id"]
+
+        terminal = self._terminal_connected(session)
+        if terminal:
+            to_number = terminal
+
+        return from_number or session.caller_id or "", to_number or session.connected_line or ""
+
+    def _member_channel(self) -> int:
+        """Which stereo track carries the employee (MANGO: 1 or -1)."""
+
+        raw = str(self.cfg.mango.member_channel)
+        if raw in ("1", "-1"):
+            return int(raw)
+        # auto: track 1 = received, track 2 = transmitted
+        return 1 if self.cfg.mango.employee_side == "rx" else -1
+
+    def _build_meta(self, session: CallSession) -> CallMeta:
+        direction, source = self._resolve_direction(session)
+        session.direction = direction
+        session.direction_source = source
+
+        if session.dial_direction and session.dial_direction != direction:
+            self.log.info(
+                "direction of %s is %s (%s), its Dial role says %s",
+                session.channel,
+                direction,
+                source,
+                session.dial_direction,
+            )
+        if source == "default":
+            self.log.warning(
+                "direction of %s is unknown, using %s",
+                session.channel,
+                direction,
+            )
+
+        from_number, to_number = self._resolve_numbers(session)
+        return CallMeta(
+            crmid=session.row.crmid,
+            member_id=getattr(session.row, "member_id", None),
+            direction=direction,
+            from_number=from_number,
+            to_number=to_number,
+            created_utc=session.started_at or session.created_at,
+            member_channel=self._member_channel(),
+            diarization=self.cfg.mango.diarization,
+        )
+
+    def _cleanup(
+        self,
+        session: CallSession,
+        wav_path: Optional[Path],
+        keep_wav: bool = False,
+    ) -> None:
+        """Remove the recording files (debug mode keeps them)."""
+
+        if self.cfg.recording.keep_files:
+            self.log.info("debug mode: keeping the files of %s", session.channel)
+            return
+
+        directory = Path(self.cfg.recording.directory)
+        targets = [directory / name for name in session.files.values()]
+        if wav_path is not None and not keep_wav:
+            targets.append(wav_path)
+        for target in targets:
+            try:
+                if target.exists():
+                    target.unlink()
+            except OSError as exc:
+                self.log.warning("cannot delete %s: %s", target, exc)
+
+    # ---------------------------------------------------------------- audit
+
+    def _audit(
+        self,
+        session: CallSession,
+        result: Optional[UploadResult],
+        call_id: Optional[int] = None,
+    ) -> None:
+        record = {
+            "ts": _utcnow().isoformat(),
+            "call_id": call_id,
+            "channel": session.channel,
+            "peer": session.peer,
+            "uniqueid": session.uniqueid,
+            "crmid": session.row.crmid,
+            "member_id": getattr(session.row, "member_id", None),
+            "direction": session.direction,
+            "direction_source": session.direction_source,
+            "dial_direction": session.dial_direction,
+            "origin": session.origin,
+            "from": session.from_number or session.caller_id,
+            "to": session.to_number or session.connected_line,
+            "start_utc": session.started_at.isoformat() if session.started_at else None,
+            "stop_utc": session.stopped_at.isoformat() if session.stopped_at else None,
+            "duration_s": session.duration,
+            "stereo": {
+                "order": self.cfg.recording.stereo_order,
+                "employee_side": self.cfg.mango.employee_side,
+                "member_channel": self._member_channel(),
+            },
+            "files": dict(session.files),
+            "wav": session.wav_path,
+            "upload": {
+                "ok": result.ok if result else False,
+                "result": result.result_code if result else None,
+                "request_id": result.request_id if result else None,
+                "http_status": result.http_status if result else 0,
+                "error": result.error if result else "not uploaded",
+            },
+            "errors": session.errors,
+        }
+
+        path = Path(self.cfg.audit_log)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+        except OSError as exc:
+            self.log.warning("cannot write the audit log %s: %s", path, exc)
+
+    # ------------------------------------------------------------- helpers
+
+    def _local_peer(self, channel: str) -> Optional[str]:
+        """The other half of a Local channel pair, if it is already known."""
+
+        if not channel.lower().startswith("local/"):
+            return None
+        base = base_channel(channel)
+        for other in self.channel_info:
+            if other != channel and base_channel(other) == base:
+                return other
+        return None
+
+    def _update_local_peers(self) -> None:
+        for session in self.sessions.values():
+            if not session.peer:
+                peer = self._local_peer(session.channel)
+                if peer:
+                    session.peer = peer
+
+    async def _retry_loop(self) -> None:
+        """Upload the calls whose upload failed earlier."""
+
+        while True:
+            try:
+                await asyncio.sleep(max(30, self.cfg.calls.retry_interval))
+                await self._retry_pending()
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                self.log.exception("error in the retry loop")
+
+    async def _retry_pending(self) -> None:
+        """Retry every pending or failed call that still has its WAV."""
+
+        if not self.store.available:
+            return
+        rows = await asyncio.to_thread(
+            self.store.pending, self.cfg.calls.retry_batch
+        )
+        for row in rows:
+            wav = Path(self.cfg.recording.directory) / row.wav_file
+            if not row.wav_file or not wav.exists():
+                self.log.warning(
+                    "the recording of the call %s is gone, it cannot be uploaded",
+                    row.id,
+                )
+                await asyncio.to_thread(
+                    self.store.mark_failed, row.id, "recording file is gone"
+                )
+                continue
+
+            self.log.info(
+                "retrying the upload of the call %s (%s)", row.id, row.channel
+            )
+            result = await asyncio.to_thread(
+                self.mango.upload, wav, None, None, row.payload
+            )
+            await asyncio.to_thread(self.store.finish, row.id, result)
+            if result.ok:
+                self.log.info(
+                    "retry ok for the call %s (request_id=%s)", row.id, result.request_id
+                )
+                try:
+                    wav.unlink()
+                except OSError as exc:
+                    self.log.warning("cannot delete %s: %s", wav, exc)
+            else:
+                self.log.error("retry failed for the call %s: %s", row.id, result.error)
+
+    async def _maintenance_loop(self) -> None:
+        while True:
+            try:
+                await asyncio.sleep(30)
+                await asyncio.to_thread(self.table.reload_if_due)
+                self._reap()
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                self.log.exception("error in the maintenance loop")
+
+    def _reap(self) -> None:
+        """Finalize sessions whose Hangup event was never received."""
+
+        now = _utcnow()
+        stale = [
+            session
+            for session in self.sessions.values()
+            if (now - session.created_at).total_seconds() > _MAX_SESSION_SECONDS
+        ]
+        for session in stale:
+            self.sessions.pop(session.channel, None)
+            session.stopped_at = now
+            self.log.warning(
+                "session %s was never closed, finalizing it now", session.channel
+            )
+            self._spawn(self._finalize(session))
+
+    def _spawn(self, coro) -> None:
+        task = asyncio.ensure_future(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)

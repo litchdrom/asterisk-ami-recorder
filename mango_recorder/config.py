@@ -1,0 +1,286 @@
+"""Configuration model and loader for the Asterisk -> MANGO OFFICE recorder.
+
+Python 3.9+ (developed against 3.11).
+
+Secrets are never stored in the YAML file: every value may reference an
+environment variable with ``${VAR}`` (mandatory) or ``${VAR:-default}``.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass, field, fields
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+import yaml
+
+
+class ConfigError(RuntimeError):
+    """Raised when the configuration file is missing or malformed."""
+
+
+_ENV_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+
+
+def _expand_env(value: Any) -> Any:
+    """Expand ``${VAR}`` / ``${VAR:-default}`` references from the environment."""
+
+    if isinstance(value, str):
+
+        def _repl(match: "re.Match[str]") -> str:
+            name, default = match.group(1), match.group(2)
+            env_value = os.environ.get(name)
+            if env_value:
+                return env_value
+            if default is not None:
+                return default
+            raise ConfigError(
+                f"environment variable {name!r} is not set and has no default"
+            )
+
+        return _ENV_RE.sub(_repl, value)
+    if isinstance(value, dict):
+        return {key: _expand_env(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_expand_env(item) for item in value]
+    return value
+
+
+def _section(cls, data: Optional[Dict[str, Any]]):
+    """Build a dataclass from a mapping, rejecting unknown option names."""
+
+    known = {item.name for item in fields(cls)}
+    payload = dict(data or {})
+    unknown = set(payload.keys()) - known
+    if unknown:
+        raise ConfigError(
+            f"unknown option(s) for {cls.__name__}: {', '.join(sorted(unknown))}"
+        )
+    return cls(**payload)
+
+
+@dataclass
+class AmiConfig:
+    """AMI connection settings (ami.conf / manager.conf)."""
+
+    host: str = "127.0.0.1"
+    port: int = 5038
+    username: str = "manager"
+    secret: str = ""
+    ssl: bool = False
+    events: str = "on"
+    ping_interval: int = 10
+    reconnect_timeout: int = 5
+
+
+@dataclass
+class MySQLConfig:
+    """MySQL connection settings for the `asterisk`.`detectionm` table."""
+
+    host: str = "127.0.0.1"
+    port: int = 3306
+    user: str = ""
+    password: str = ""
+    database: str = "asterisk"
+    table: str = "detectionm"
+    charset: str = "utf8mb4"
+    connect_timeout: int = 5
+
+
+@dataclass
+class DetectionConfig:
+    """How the detection table is read and matched against AMI channels."""
+
+    # Column names inside the detection table.
+    channel_column: str = "channel"
+    crmid_column: str = "crmid"
+    # Optional columns; when left empty they are auto-detected in
+    # information_schema (first hit wins among the candidate lists).
+    direction_column: str = ""
+    member_id_column: str = ""
+    enabled_column: str = ""
+    direction_candidates: tuple = ("direction", "dir", "call_direction", "type", "kind")
+    member_id_candidates: tuple = (
+        "member_id",
+        "memberid",
+        "employee_id",
+        "employeeid",
+        "user_id",
+    )
+    enabled_candidates: tuple = ("enabled", "active", "is_active", "enable")
+    # "auto" tries exact match, then base-name match, then glob match.
+    match_mode: str = "auto"
+    # Seconds between two reloads of the detection table.
+    reload_interval: int = 60
+    # Used when the AMI events do not reveal the direction of the call.
+    default_direction: str = "OUT"
+    # How the direction is derived from the AMI events:
+    #   "origin" -> follow the call upstream to the leg the call came from and
+    #               classify it with network_channel_patterns (a Local channel
+    #               is never the outer leg, so its own Dial role is useless)
+    #   "dial"   -> the described channel is the Dial Source => OUT, else IN
+    direction_rule: str = "origin"
+    # Channels that carry calls from the network.  Used by the "origin" rule.
+    network_channel_patterns: tuple = (
+        "SIP/trunk*",
+        "PJSIP/trunk*",
+        "IAX/trunk*",
+        "SIP/pstn*",
+        "PJSIP/pstn*",
+    )
+
+
+@dataclass
+class RecordingConfig:
+    """Where and how the call audio is recorded."""
+
+    # Asterisk monitor spool directory (asterisk.conf -> [directories] monitored).
+    directory: str = "/var/spool/asterisk/monitor"
+    # "split"  -> MixMonitor r()/t() files merged into a stereo WAV.
+    # "interleave" -> MixMonitor D option (.raw) converted to a stereo WAV.
+    mode: str = "split"
+    # Sample rate of the interleaved .raw file (MixMonitor writes 8 kHz linear).
+    raw_sample_rate: int = 8000
+    # "answered" starts the recording when the channel reaches state Up,
+    # "created" starts it as soon as the channel appears.
+    start_on: str = "answered"
+    # Extra MixMonitor options, e.g. "b" (only while bridged) or "p" (beep).
+    mixmonitor_options: str = ""
+    # Track order of the produced stereo file:
+    #   "rx_tx" -> track 1 = what the described channel hears, track 2 = what it says
+    #   "tx_rx" -> the other way round
+    stereo_order: str = "rx_tx"
+    # Debug switch: keep the uploaded WAV and the source files on disk.
+    keep_files: bool = False
+    # Keep the WAV when the upload failed, so that it can be retried later.
+    keep_failed_files: bool = True
+    # Seconds to wait for Asterisk to flush the recording after hangup.
+    wait_for_file_seconds: int = 30
+    # Calls shorter than this are not uploaded (silence / failed dials).
+    min_duration_seconds: float = 1.0
+    filename_prefix: str = "mango"
+    # Maximum accepted upload size (MANGO rejects > 100 MB with HTTP 413).
+    max_upload_bytes: int = 100 * 1024 * 1024
+
+
+@dataclass
+class MangoConfig:
+    """MANGO OFFICE offline recognition endpoint (3.10.1)."""
+
+    url: str = "https://app.mango-office.ru/vpbx/offline_record/recognize"
+    # «Уникальный код вашей АТС» - sent as vpbx_api_key.
+    api_key: str = ""
+    # «Ключ для создания подписи» - never sent, it only signs the request:
+    # sign = sha256(vpbx_api_key + json + vpbx_api_salt)
+    api_salt: str = ""
+    # Optional static signature, only if your integration really uses one.
+    # When it is empty the signature is calculated for every request.
+    sign: str = ""
+    # "user_id" (subscriber id) or "member_id" (deprecated employee id).
+    id_field: str = "user_id"
+    # Which track of the stereo file carries the employee:
+    #   "tx" -> the audio the described channel transmits (channel B / 2nd track)
+    #   "rx" -> the audio the described channel receives   (channel A / 1st track)
+    employee_side: str = "tx"
+    # "auto" derives member_channel from employee_side, otherwise 1 / -1.
+    member_channel: str = "auto"
+    # false for a two channel (stereo) file, true for a single channel file.
+    diarization: bool = False
+    timeout: int = 120
+    retries: int = 2
+    verify_tls: bool = True
+
+
+@dataclass
+class CallsConfig:
+    """The table that keeps the history of the monitored calls."""
+
+    enabled: bool = True
+    table: str = "detectionm_calls"
+    # Seconds between two attempts to upload the calls that failed.
+    retry_interval: int = 300
+    # How often a call may be uploaded before it is given up.
+    max_attempts: int = 5
+    # How many failed calls are retried in one round.
+    retry_batch: int = 20
+
+
+@dataclass
+class AppConfig:
+    """Root configuration."""
+
+    ami: AmiConfig = field(default_factory=AmiConfig)
+    mysql: MySQLConfig = field(default_factory=MySQLConfig)
+    detection: DetectionConfig = field(default_factory=DetectionConfig)
+    recording: RecordingConfig = field(default_factory=RecordingConfig)
+    mango: MangoConfig = field(default_factory=MangoConfig)
+    calls: CallsConfig = field(default_factory=CallsConfig)
+    log_level: str = "INFO"
+    log_file: str = ""
+    audit_log: str = "/var/log/asterisk-mango-recorder/audit.jsonl"
+
+    @classmethod
+    def from_yaml(cls, path: str | Path) -> "AppConfig":
+        cfg_path = Path(path)
+        if not cfg_path.is_file():
+            raise ConfigError(f"config file not found: {cfg_path}")
+        raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        if not isinstance(raw, dict):
+            raise ConfigError("config root must be a mapping")
+        raw = _expand_env(raw)
+
+        known = {item.name for item in fields(cls)}
+        unknown = set(raw.keys()) - known
+        if unknown:
+            raise ConfigError(f"unknown top level option(s): {', '.join(sorted(unknown))}")
+
+        cfg = cls(
+            ami=_section(AmiConfig, raw.get("ami")),
+            mysql=_section(MySQLConfig, raw.get("mysql")),
+            detection=_section(DetectionConfig, raw.get("detection")),
+            recording=_section(RecordingConfig, raw.get("recording")),
+            mango=_section(MangoConfig, raw.get("mango")),
+            calls=_section(CallsConfig, raw.get("calls")),
+            log_level=raw.get("log_level", "INFO"),
+            log_file=raw.get("log_file", ""),
+            audit_log=raw.get(
+                "audit_log", "/var/log/asterisk-mango-recorder/audit.jsonl"
+            ),
+        )
+        cfg.validate()
+        return cfg
+
+    def validate(self) -> None:
+        """Fail fast on obviously wrong configuration."""
+
+        if not self.mysql.user:
+            raise ConfigError("mysql.user is required")
+        if not self.mysql.password:
+            raise ConfigError("mysql.password is required")
+        if not self.mango.api_key:
+            raise ConfigError("mango.api_key is required (Уникальный код вашей АТС)")
+        if not self.mango.api_salt and not self.mango.sign:
+            raise ConfigError(
+                "mango.api_salt is required (Ключ для создания подписи) "
+                "unless a static mango.sign is configured"
+            )
+        if self.mango.id_field not in ("user_id", "member_id"):
+            raise ConfigError("mango.id_field must be 'user_id' or 'member_id'")
+        if self.mango.employee_side not in ("rx", "tx"):
+            raise ConfigError("mango.employee_side must be 'rx' or 'tx'")
+        if self.mango.member_channel not in ("auto", "1", "-1"):
+            raise ConfigError("mango.member_channel must be 'auto', '1' or '-1'")
+        if self.recording.mode not in ("split", "interleave"):
+            raise ConfigError("recording.mode must be 'split' or 'interleave'")
+        if self.recording.start_on not in ("answered", "created"):
+            raise ConfigError("recording.start_on must be 'answered' or 'created'")
+        if self.recording.stereo_order not in ("rx_tx", "tx_rx"):
+            raise ConfigError("recording.stereo_order must be 'rx_tx' or 'tx_rx'")
+        if not self.calls.table.strip():
+            raise ConfigError("calls.table is required")
+        if self.detection.default_direction.upper() not in ("IN", "OUT"):
+            raise ConfigError("detection.default_direction must be 'IN' or 'OUT'")
+        if self.detection.direction_rule not in ("origin", "dial"):
+            raise ConfigError("detection.direction_rule must be 'origin' or 'dial'")

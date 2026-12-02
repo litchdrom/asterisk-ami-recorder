@@ -1,0 +1,4 @@
+panoramisk==1.4
+PyMySQL>=1.0.2
+requests>=2.28.0
+PyYAML>=6.0

@@ -1,0 +1,89 @@
+# Asterisk -> MANGO OFFICE offline speech recognition recorder
+#
+# Every ${VAR} is read from the environment.  ${VAR:-default} has a fallback.
+# Secrets belong in the environment (systemd EnvironmentFile), never in this file.
+
+log_level: INFO
+log_file: ""                                        # /var/log/asterisk-ami-recorder/recorder.log
+audit_log: "/var/log/asterisk-ami-recorder/audit.jsonl"
+
+ami:
+  host: "127.0.0.1"
+  port: 5038
+  username: "${AMI_USERNAME:-mango}"
+  secret: "${AMI_SECRET}"
+  ssl: false
+  events: "on"                                     # "on" = subscribe to all events
+  ping_interval: 10
+  reconnect_timeout: 5
+
+mysql:
+  host: "127.0.0.1"
+  port: 3306
+  user: "${MYSQL_USER:-mango}"
+  password: "${MYSQL_PASSWORD}"
+  database: "asterisk"                             # schema
+  table: "detectionm"                              # table
+  charset: "utf8mb4"
+  connect_timeout: 5
+
+detection:
+  channel_column: "channel"
+  crmid_column: "crmid"
+  # Empty = auto detected in information_schema (direction/member_id/enabled).
+  direction_column: ""
+  member_id_column: ""
+  enabled_column: ""
+  match_mode: "auto"                               # auto | exact | base | glob
+  reload_interval: 60                              # seconds between table reloads
+  default_direction: "OUT"                         # used when the AMI events are ambiguous
+  # How the direction is derived from the AMI events:
+  #   origin -> follow the call upstream to the leg it came from (a Local
+  #             channel is never that leg) and classify it with the patterns
+  #             below: network -> IN, internal extension -> OUT
+  #   dial   -> the described channel is the Dial Source => OUT, else IN
+  direction_rule: "origin"
+  network_channel_patterns:                        # your trunks / PSTN endpoints
+    - "SIP/trunk*"
+    - "PJSIP/trunk*"
+    - "IAX/trunk*"
+    - "SIP/pstn*"
+    - "PJSIP/pstn*"
+
+recording:
+  directory: "/var/spool/asterisk/monitor"         # asterisk.conf [directories] monitored
+  mode: "split"                                    # split (r/t -> stereo wav) | interleave (D -> raw)
+  raw_sample_rate: 8000                            # only used by mode: interleave
+  start_on: "answered"                             # answered | created
+  mixmonitor_options: ""                           # extra options, e.g. "b" (only while bridged)
+  stereo_order: "rx_tx"                            # rx_tx = track1 = heard, track2 = spoken
+  keep_files: false                                # DEBUG: true keeps the wav + source files
+  keep_failed_files: true                          # keep the wav when the upload failed (it is retried)
+  wait_for_file_seconds: 30                        # how long to wait for Asterisk to flush the file
+  min_duration_seconds: 1.0                        # shorter calls are not uploaded
+  filename_prefix: "mango"                         # -> mango_<crmid>_<uniqueid>.wav
+  max_upload_bytes: 104857600                      # MANGO rejects more than 100 MB
+
+mango:
+  url: "https://app.mango-office.ru/vpbx/offline_record/recognize"
+  # «Уникальный код вашей АТС»  (ЛК → Интеграции → API коннектор)
+  api_key: "${MANGO_API_KEY}"
+  # «Ключ для создания подписи» - it is never sent, it only signs the request:
+  #   sign = sha256(vpbx_api_key + json + vpbx_api_salt)
+  api_salt: "${MANGO_API_SALT}"
+  # leave empty: the signature is calculated for every request
+  sign: ""
+  id_field: "user_id"                              # user_id (subscriber) | member_id (deprecated)
+  employee_side: "tx"                              # tx = the described channel transmits, rx = it receives
+  member_channel: "auto"                           # auto (from employee_side) | 1 | -1
+  diarization: false                               # false for a stereo file, true for mono
+  timeout: 120
+  retries: 2
+  verify_tls: true
+
+calls:
+  enabled: true
+  table: "detectionm_calls"                        # schema "asterisk"
+  retry_interval: 300                              # seconds between two upload retries
+  max_attempts: 5                                  # how often a call may be uploaded
+  retry_batch: 20
