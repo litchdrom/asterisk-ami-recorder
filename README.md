@@ -148,6 +148,7 @@ chmod 750 /var/spool/asterisk/monitor
 | `detection.default_direction` | fallback when the AMI events do not reveal the direction |
 | `detection.network_channel_patterns` | the channel names that belong to the network (the trunks) |
 | `detection.network_contexts` | the Asterisk contexts that belong to the network — see below |
+| `detection.extension_number_ranges` | the number range of your extensions, e.g. `["101-599"]` — see below |
 | `recording.directory` | Asterisk monitor spool directory |
 | `recording.mode` | `split` (r/t files → stereo WAV) or `interleave` (`.raw` with `D` → stereo WAV) |
 | `recording.start_on` | `answered` (default) or `created` |
@@ -166,9 +167,11 @@ The direction is resolved in this order:
 2. **`detection.direction_rule`** decides how the AMI events are used:
    * `origin` (default) — the `Dial` events build the call graph, both halves
      of a `Local/` pair count as **one** leg, and the call is followed
-     *upstream* to the leg it came from. If that leg matches
-     `detection.network_channel_patterns` the call came **IN** from the
-     network, otherwise it was placed **OUT** by an internal extension.
+     *upstream* to the leg it came from. That leg is a network leg when it
+     matches `detection.network_channel_patterns`, was created in one of the
+     `detection.network_contexts`, or carries a number that is outside
+     `detection.extension_number_ranges`; otherwise it was placed **OUT** by
+     an internal extension.
      This matters because a `Local/` channel is never the outer leg of a
      call: its own `Dial` role would always say "IN".
    * `dial` — simple rule: the described channel is the `Dial` `Source` →
@@ -197,8 +200,10 @@ them in `detection.network_channel_patterns` (e.g. `["SIP/mysite-trunk*"]`).
 Many PBXes name the trunk leg after the number that was dialled:
 `SIP/00607-00000009`. No name pattern can match that — the number changes
 with every call — so the recorder cannot tell a trunk from an extension by
-its name alone. The **Asterisk context** tells it: a trunk that receives a
-call from the network is created in the inbound context of your dialplan.
+its name alone. There are two ways out, and they can be combined.
+
+**By the Asterisk context.** A trunk that receives a call from the network is
+created in the inbound context of your dialplan:
 
 ```yaml
 detection:
@@ -207,12 +212,38 @@ detection:
     - "from-pstn"
 ```
 
-Every channel is now tracked with the context it was created in
-(`Newchannel` → `Context`), and a leg that was created in one of these
-contexts is a network leg even when its name matches nothing. With that, a
-call that arrives on `SIP/00607` and is answered by extension 307 is
-`IN`, and a call that 307 makes to `SIP/00607` is `OUT` — the same rule, no
-number patterns needed.
+Every channel is tracked with the context it was created in (`Newchannel` →
+`Context`), and a leg that was created in one of these contexts is a network
+leg even when its name matches nothing.
+
+**By your numbering plan.** This is the surest way when the extensions have
+their own number range:
+
+```yaml
+detection:
+  extension_number_ranges:
+    - "101-599"
+```
+
+A channel whose number is inside one of these ranges is an internal
+extension; every other numbered channel is a network leg. The **length is
+part of the range**, which is what keeps the two apart when the digits are
+the same:
+
+| Channel | Number | Range | Result |
+|---|---|---|---|
+| `SIP/307-00000001` | `307` | 3 digits, 101‑599 | extension → `OUT` |
+| `SIP/00607-00000009` | `00607` | 5 digits | network → `IN` |
+| `SIP/isp0-00000001` | — | no number | the name or the context decides |
+
+`307` is inside `101-599`, `00607` is not — it is five digits long, so it
+cannot be an extension, no matter that it reads as 607. The peers of your
+extensions (`00401-00999`, the trunk access code in front of the number) are
+therefore classified as network legs automatically.
+
+With the numbering plan alone, and without a single name pattern: a call
+that arrives on `SIP/00607` and is answered by extension 307 is `IN`, and a
+call that 307 makes to `SIP/00607` is `OUT`.
 
 If the described channel of such a call is the trunk leg itself
 (`SIP/00607`), put a pattern for it into `detectionm` and set the

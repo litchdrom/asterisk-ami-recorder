@@ -1069,6 +1069,114 @@ def test_calls_table_schema() -> None:
     print("ok  calls table schema")
 
 
+def test_number_ranges() -> None:
+    """The numbering plan: extensions 101-599, peers 00401-00999."""
+
+    from mango_recorder.detection import (
+        channel_number,
+        number_in_ranges,
+        parse_number_ranges,
+    )
+
+    ranges = parse_number_ranges(("101-599", "00401-00999"))
+    assert ranges == [("101", "599"), ("00401", "00999")]
+
+    assert channel_number("SIP/00607-00000009") == "00607"
+    assert channel_number("SIP/307-00000001") == "307"
+    assert channel_number("SIP/isp0-00000001") is None
+
+    extensions = parse_number_ranges(("101-599",))
+    assert number_in_ranges("307", extensions) is True
+    assert number_in_ranges("101", extensions) is True
+    assert number_in_ranges("599", extensions) is True
+    # the same digits with a trunk access code in front are a peer
+    assert number_in_ranges("00607", extensions) is False
+    assert number_in_ranges("607", extensions) is False
+    # a trunk number is not an extension either
+    assert number_in_ranges("1000", extensions) is False
+
+    peers = parse_number_ranges(("00401-00999",))
+    assert number_in_ranges("00607", peers) is True
+    assert number_in_ranges("307", peers) is False
+    print("ok  number ranges")
+
+
+def test_direction_by_numbering_plan() -> None:
+    """The numbering plan alone decides the direction of a call."""
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _config(Path(tmp))
+            # no name pattern, no context: only the numbering plan
+            cfg.detection.network_channel_patterns = ()
+            cfg.detection.network_contexts = ()
+            cfg.detection.extension_number_ranges = ("101-599",)
+
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [DetectionRow(channel="SIP/307", crmid=11)]
+
+            async def new_channel(channel: str, uniqueid: str, caller: str) -> None:
+                await service.on_event(
+                    service.manager,
+                    Message(
+                        {
+                            "Event": "Newchannel",
+                            "Channel": channel,
+                            "CallerIDNum": caller,
+                            "ConnectedLineNum": "307",
+                            "Context": "from-internal",
+                            "Uniqueid": uniqueid,
+                        }
+                    ),
+                )
+
+            async def dial(source: str, destination: str, connected: str) -> None:
+                await service.on_event(
+                    service.manager,
+                    Message(
+                        {
+                            "Event": "Dial",
+                            "Source": source,
+                            "Destination": destination,
+                            "CallerIDNum": "307",
+                            "ConnectedLineNum": connected,
+                            "SubEvent": "Begin",
+                        }
+                    ),
+                )
+
+            # ---- outbound: 307 calls the peer 00607 -------------------
+            await new_channel("SIP/307-00000001", "1699999999.1", "307")
+            await new_channel("SIP/00607-00000002", "1699999999.2", "307")
+            await dial("SIP/307-00000001", "SIP/00607-00000002", "00607")
+
+            session = service.sessions["SIP/307-00000001"]
+            direction, source = service._resolve_direction(session)
+            assert direction == "OUT", (direction, source)
+            assert source == "ami:origin:internal", source
+
+            from_number, to_number = service._resolve_numbers(session)
+            assert from_number == "307", from_number
+            assert to_number == "00607", to_number
+
+            # ---- inbound: the peer 00607 calls 307 --------------------
+            service.sessions.clear()
+            service.dial_edges.clear()
+
+            await new_channel("SIP/00607-00000009", "1699999999.3", "00607")
+            await new_channel("SIP/307-00000010", "1699999999.4", "00607")
+            await dial("SIP/00607-00000009", "SIP/307-00000010", "307")
+
+            session = service.sessions["SIP/307-00000010"]
+            direction, source = service._resolve_direction(session)
+            assert direction == "IN", (direction, source)
+            assert source == "ami:origin:network", source
+
+    asyncio.run(scenario())
+    print("ok  direction by numbering plan")
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     test_raw_to_wav()
@@ -1078,6 +1186,8 @@ def main() -> int:
     test_panoramisk_dispatch_contract()
     test_direction_origin_rule()
     test_trunk_recognised_by_context()
+    test_number_ranges()
+    test_direction_by_numbering_plan()
     test_mango_signature()
     test_multipart_signature_roundtrip()
     test_users_parsing()

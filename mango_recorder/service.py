@@ -32,7 +32,13 @@ from panoramisk import Manager
 from . import audio
 from .calls import CallStore
 from .config import AppConfig
-from .detection import DetectionTable, base_channel
+from .detection import (
+    DetectionTable,
+    base_channel,
+    channel_number,
+    number_in_ranges,
+    parse_number_ranges,
+)
 from .mango_api import CallMeta, MangoClient, UploadResult
 
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9_-]")
@@ -613,6 +619,16 @@ class RecorderService:
                 for pattern in contexts:
                     if fnmatch.fnmatch(context, pattern):
                         return True
+
+        # The numbering plan decides it: a number inside the extension ranges
+        # is an internal extension, every other number (00607) is a network
+        # leg.  The length is part of the range, so 007 is not 7.
+        ranges = parse_number_ranges(self.cfg.detection.extension_number_ranges)
+        if ranges:
+            number = channel_number(origin)
+            if number is not None:
+                return not number_in_ranges(number, ranges)
+
         return False
 
     def _resolve_direction(self, session: CallSession) -> Tuple[str, str]:

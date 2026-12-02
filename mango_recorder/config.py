@@ -136,6 +136,11 @@ class DetectionConfig:
     # one of them is a trunk, even when the channel is named after the number
     # that was dialled (SIP/00607) and no name pattern can match it.
     network_contexts: tuple = ()
+    # The numbers of your extensions, e.g. ("101-599",).  A channel whose
+    # number is inside one of these ranges is an internal extension, every
+    # other numbered channel (00607) is a network leg.  The length is part of
+    # the range, so 101-599 and 00401-00999 do not overlap.
+    extension_number_ranges: tuple = ()
 
 
 @dataclass

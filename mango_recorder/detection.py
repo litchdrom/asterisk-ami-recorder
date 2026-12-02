@@ -12,7 +12,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import pymysql
 
@@ -44,6 +44,57 @@ def channel_extension(name: str) -> str:
     if "@" in base:
         base = base.split("@", 1)[0]
     return base.strip()
+
+
+def channel_number(name: str) -> Optional[str]:
+    """The digits of a channel name, as they are written.
+
+    ``SIP/00607-00000009`` -> ``"00607"`` (the leading zeros are kept, they
+    are part of the numbering plan), ``SIP/isp0`` -> ``None``.
+    """
+
+    extension = channel_extension(name)
+    return extension if extension.isdigit() else None
+
+
+def parse_number_ranges(spec: Any) -> List[Tuple[str, str]]:
+    """Parse ``"101-599"`` / ``"00401-00999"`` into digit string ranges.
+
+    The length is part of the range: ``101-599`` are the three digit numbers
+    101..599, and ``00401-00999`` are the five digit numbers 00401..00999.
+    That is what keeps an extension (307) apart from a peer (00607) whose
+    digits are the same but with a trunk access code in front of them.
+    """
+
+    if spec is None:
+        return []
+    if isinstance(spec, (list, tuple)):
+        parts = [str(item) for item in spec]
+    else:
+        parts = str(spec).split(",")
+
+    ranges: List[Tuple[str, str]] = []
+    for part in parts:
+        text = part.strip()
+        if not text:
+            continue
+        low, separator, high = text.partition("-")
+        low = low.strip()
+        high = high.strip() if separator else low
+        if low.isdigit() and high.isdigit():
+            ranges.append((low, high))
+    return ranges
+
+
+def number_in_ranges(number: str, ranges: Sequence[Tuple[str, str]]) -> bool:
+    """True when ``number`` is inside one of the digit string ranges."""
+
+    for low, high in ranges:
+        if len(number) != len(low) or len(number) != len(high):
+            continue
+        if low <= number <= high:
+            return True
+    return False
 
 
 @dataclass
