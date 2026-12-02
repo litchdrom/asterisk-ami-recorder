@@ -54,6 +54,10 @@ detection:
     - "IAX/trunk*"
     - "SIP/pstn*"
     - "PJSIP/pstn*"
+  # Asterisk contexts that belong to the network.  A leg that was created in
+  # one of them is a trunk, even when the channel is named after the number
+  # that was dialled (SIP/00607) and no name pattern can match it.
+  network_contexts: []
 
 recording:
   directory: "/var/spool/asterisk/monitor"         # asterisk.conf [directories] monitored
@@ -90,7 +94,10 @@ mango:
 
 calls:
   enabled: true
-  table: "detectionm_calls"                        # schema "asterisk"
+  table: "detectionm_calls"                        # schema: mysql.database
+  # The schema of the calls table.  Leave it empty: the calls table then
+  # lives in the schema of the detection table.
+  database: ""
   retry_interval: 300                              # seconds between two upload retries
   max_attempts: 5                                  # how often a call may be uploaded
   retry_batch: 20

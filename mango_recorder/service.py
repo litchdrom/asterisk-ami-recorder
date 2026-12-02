@@ -239,6 +239,7 @@ class RecorderService:
             ("caller_id", "CallerIDNum"),
             ("connected_line", "ConnectedLineNum"),
             ("caller_name", "CallerIDName"),
+            ("context", "Context"),
         ):
             value = _header(message, header)
             if value:
@@ -601,6 +602,17 @@ class RecorderService:
         for pattern in self.cfg.detection.network_channel_patterns:
             if fnmatch.fnmatch(origin, pattern) or fnmatch.fnmatch(base, pattern):
                 return True
+
+        # A trunk that is named after the number that was dialled
+        # (SIP/00607-00000001) cannot be recognised by its name.  The Asterisk
+        # context it was created in tells a trunk from an extension.
+        contexts = self.cfg.detection.network_contexts
+        if contexts:
+            context = self.channel_info.get(origin, {}).get("context", "")
+            if context:
+                for pattern in contexts:
+                    if fnmatch.fnmatch(context, pattern):
+                        return True
         return False
 
     def _resolve_direction(self, session: CallSession) -> Tuple[str, str]:

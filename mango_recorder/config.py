@@ -132,6 +132,10 @@ class DetectionConfig:
         "SIP/pstn*",
         "PJSIP/pstn*",
     )
+    # Asterisk contexts that belong to the network.  A leg that was created in
+    # one of them is a trunk, even when the channel is named after the number
+    # that was dialled (SIP/00607) and no name pattern can match it.
+    network_contexts: tuple = ()
 
 
 @dataclass
@@ -203,6 +207,8 @@ class CallsConfig:
     """The table that keeps the history of the monitored calls."""
 
     enabled: bool = True
+    # The schema of the table.  Empty = the schema of the detection table.
+    database: str = ""
     table: str = "detectionm_calls"
     # Seconds between two attempts to upload the calls that failed.
     retry_interval: int = 300

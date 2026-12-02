@@ -974,6 +974,101 @@ def test_config_reads_the_env_file() -> None:
     print("ok  config reads the env file")
 
 
+def test_trunk_recognised_by_context() -> None:
+    """A trunk named after the number it dialled (SIP/00607) is a trunk."""
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _config(Path(tmp))
+            cfg.detection.network_contexts = ("from-trunk",)
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [DetectionRow(channel="PJSIP/307", crmid=11)]
+
+            # the trunk leg: named after the number, created in from-trunk
+            await service.on_event(
+                service.manager,
+                Message(
+                    {
+                        "Event": "Newchannel",
+                        "Channel": "SIP/00607-00000009",
+                        "CallerIDNum": "375298765432",
+                        "Context": "from-trunk",
+                        "Uniqueid": "1699999999.1",
+                    }
+                ),
+            )
+            # the employee that was called
+            await service.on_event(
+                service.manager,
+                Message(
+                    {
+                        "Event": "Newchannel",
+                        "Channel": "PJSIP/307-00000010",
+                        "CallerIDNum": "375298765432",
+                        "ConnectedLineNum": "307",
+                        "Context": "from-internal",
+                        "Uniqueid": "1699999999.2",
+                    }
+                ),
+            )
+            # the trunk dialled into the extension
+            await service.on_event(
+                service.manager,
+                Message(
+                    {
+                        "Event": "Dial",
+                        "Source": "SIP/00607-00000009",
+                        "Destination": "PJSIP/307-00000010",
+                        "CallerIDNum": "375298765432",
+                        "ConnectedLineNum": "307",
+                        "SubEvent": "Begin",
+                    }
+                ),
+            )
+
+            session = service.sessions["PJSIP/307-00000010"]
+            direction, source = service._resolve_direction(session)
+            assert direction == "IN", (direction, source)
+            assert source == "ami:origin:network", source
+
+            from_number, to_number = service._resolve_numbers(session)
+            assert from_number == "375298765432", from_number
+            assert to_number == "307", to_number
+
+            # without the context the name pattern cannot match SIP/00607
+            cfg.detection.network_contexts = ()
+            direction, source = service._resolve_direction(session)
+            assert direction == "OUT", (direction, source)
+            assert source == "ami:origin:internal", source
+
+    asyncio.run(scenario())
+    print("ok  trunk recognised by context")
+
+
+def test_calls_table_schema() -> None:
+    """The calls table can live in its own schema."""
+
+    from mango_recorder.calls import CallStore
+
+    cfg = _config(Path("."))
+    cfg.mysql.database = "asterisk"
+
+    cfg.calls.database = ""
+    cfg.calls.table = "detectionm_calls"
+    store = CallStore(cfg, LOG, connect=lambda: FakeConnection())
+    assert store._table == "`asterisk`.`detectionm_calls`", store._table
+
+    cfg.calls.database = "audit"
+    store = CallStore(cfg, LOG, connect=lambda: FakeConnection())
+    assert store._table == "`audit`.`detectionm_calls`", store._table
+
+    cfg.calls.table = "calls_history"
+    store = CallStore(cfg, LOG, connect=lambda: FakeConnection())
+    assert store._table == "`audit`.`calls_history`", store._table
+    print("ok  calls table schema")
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     test_raw_to_wav()
@@ -982,6 +1077,7 @@ def main() -> int:
     test_payload()
     test_panoramisk_dispatch_contract()
     test_direction_origin_rule()
+    test_trunk_recognised_by_context()
     test_mango_signature()
     test_multipart_signature_roundtrip()
     test_users_parsing()
@@ -991,6 +1087,7 @@ def main() -> int:
     test_env_file_does_not_override()
     test_config_reads_the_env_file()
     test_calls_store()
+    test_calls_table_schema()
     test_service_flow()
     test_service_flow_interleave()
     print("\nall smoke tests passed")

@@ -3,6 +3,11 @@
 --  schema "asterisk", table "detectionm"  -> the channels to monitor
 --                    table "detectionm_calls" -> the monitored calls
 -- =====================================================================
+--
+-- The schema and the table names are configuration (mysql.database,
+-- mysql.table, calls.database, calls.table).  Replace "asterisk" below
+-- with your own schema name before running this file.
+--
 
 CREATE DATABASE IF NOT EXISTS `asterisk`
   DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;

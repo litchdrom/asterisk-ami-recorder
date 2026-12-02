@@ -140,11 +140,14 @@ chmod 750 /var/spool/asterisk/monitor
 
 | Option | Meaning |
 |---|---|
-| `detection.database` / `detection.table` | `asterisk` / `detectionm` |
+| `mysql.database` / `mysql.table` | the schema and the name of the detection table (`asterisk` / `detectionm`) |
+| `calls.database` / `calls.table` | the schema and the name of the calls table; an empty `calls.database` puts it in the schema of the detection table |
 | `detection.channel_column` / `crmid_column` | `channel` / `crmid` |
 | `detection.direction_column`, `member_id_column`, `enabled_column` | left empty → auto-detected in `information_schema` |
 | `detection.match_mode` | `auto` = exact, then base name (`PJSIP/7001` matches `PJSIP/7001-00000001`), then glob (`PJSIP/7001*`) |
 | `detection.default_direction` | fallback when the AMI events do not reveal the direction |
+| `detection.network_channel_patterns` | the channel names that belong to the network (the trunks) |
+| `detection.network_contexts` | the Asterisk contexts that belong to the network — see below |
 | `recording.directory` | Asterisk monitor spool directory |
 | `recording.mode` | `split` (r/t files → stereo WAV) or `interleave` (`.raw` with `D` → stereo WAV) |
 | `recording.start_on` | `answered` (default) or `created` |
@@ -174,7 +177,9 @@ The direction is resolved in this order:
    audit record then says `"direction_source": "default"`.
 
 `from` is the caller id of the origin leg, `to` is the connected line of the
-far end of the call (the last leg that does not dial onwards).
+far end of the call (the last leg that does not dial onwards). With the setup
+above — employee 307 talking to the number 00607 — `from` is `307` and `to` is
+`00607`, the number as it was dialled on the trunk.
 
 The audit record always shows how the answer was reached:
 
@@ -186,6 +191,34 @@ The audit record always shows how the answer was reached:
 If `direction_source` says `ami:origin:internal` for a call that was really
 incoming, your trunk endpoints are not named like the default patterns — list
 them in `detection.network_channel_patterns` (e.g. `["SIP/mysite-trunk*"]`).
+
+#### Trunks that are named after the number
+
+Many PBXes name the trunk leg after the number that was dialled:
+`SIP/00607-00000009`. No name pattern can match that — the number changes
+with every call — so the recorder cannot tell a trunk from an extension by
+its name alone. The **Asterisk context** tells it: a trunk that receives a
+call from the network is created in the inbound context of your dialplan.
+
+```yaml
+detection:
+  network_contexts:
+    - "from-trunk"
+    - "from-pstn"
+```
+
+Every channel is now tracked with the context it was created in
+(`Newchannel` → `Context`), and a leg that was created in one of these
+contexts is a network leg even when its name matches nothing. With that, a
+call that arrives on `SIP/00607` and is answered by extension 307 is
+`IN`, and a call that 307 makes to `SIP/00607` is `OUT` — the same rule, no
+number patterns needed.
+
+If the described channel of such a call is the trunk leg itself
+(`SIP/00607`), put a pattern for it into `detectionm` and set the
+`direction` column of that row, or use the `dial` rule
+(`detection.direction_rule: dial`), which decides from the role the channel
+had in the `Dial` event: source → `OUT`, destination → `IN`.
 
 ### Stereo tracks and `member_channel`
 
@@ -208,7 +241,6 @@ convention for your installation.
 
 `asterisk`.`detectionm_calls` holds the history of every monitored call. It is
 not only a log — it makes the upload **durable**:
-
 * the call is inserted with `status = 'pending'` **before** the upload, so a
   crash in between leaves a pending row instead of a lost recording;
 * a failed upload keeps its WAV (`recording.keep_failed_files`) and the
@@ -216,6 +248,21 @@ not only a log — it makes the upload **durable**:
   `calls.max_attempts`;
 * `request_id` is the id of the MANGO recognition job, so the result can be
   looked up later.
+
+Both tables are named in the configuration, so the schema does not have to be
+`asterisk`:
+
+```yaml
+mysql:
+  database: "asterisk"          # the schema of detectionm
+  table: "detectionm"
+calls:
+  database: ""                  # empty = the schema of detectionm
+  table: "detectionm_calls"
+```
+
+With `calls.database: "audit"` the history goes to `audit`.`detectionm_calls`
+while the channels are still read from `asterisk`.`detectionm`.
 
 ```sql
 SELECT `id`, `started_at`, `stopped_at`, `duration_s`, `channel`, `crmid`,

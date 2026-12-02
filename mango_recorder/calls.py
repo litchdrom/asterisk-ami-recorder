@@ -70,7 +70,13 @@ class CallStore:
 
     @property
     def _table(self) -> str:
-        db = self.cfg.mysql.database.replace("`", "")
+        """The qualified name of the calls table.
+
+        Its schema is ``calls.database``; when that is empty the calls table
+        lives in the schema of the detection table.
+        """
+
+        db = (self.cfg.calls.database or self.cfg.mysql.database).replace("`", "")
         table = self.cfg.calls.table.replace("`", "")
         return f"`{db}`.`{table}`"
 
