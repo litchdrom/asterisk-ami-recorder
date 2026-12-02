@@ -23,7 +23,7 @@ AMI Newchannel ──► channel matches asterisk.detectionm ──► call sess
 | Where | What |
 |---|---|
 | Asterisk | 11.0.0 or newer, with the `MixMonitor` AMI action (`manager show command MixMonitor` → `[Privilege] system,all`) |
-| AMI | a manager user with the **system** or **all** privilege — the `MixMonitor` action requires it — and read access to the events |
+| AMI | a manager user with the **system** or **all** privilege — the `MixMonitor` action requires it — and read access to the events (`read = system,call,all`) |
 | MySQL | read access to `asterisk`.`detectionm` (`channel`, `crmid`) and write access to `asterisk`.`detectionm_calls` |
 | Python | 3.9+ on the Asterisk host (3.11 recommended) |
 | MANGO OFFICE | the "Речевая аналитика / Распознавание разговоров / Офлайн-скоринг" services enabled and an API key + sign |
@@ -41,9 +41,15 @@ asterisk -rx "ami show user mango"      # privileges / read
 [mango]
 secret = <strong password>
 deny   = all
-allow  = system,all      ; the MixMonitor action needs system or all
-read   = system,all
+allow  = system,all      ; the MixMonitor and StopMixMonitor actions need it
+read   = system,call,all ; the call events need the "call" privilege
 ```
+
+The `read` line matters: `Newchannel`, `Dial`, `Bridge` and `Hangup` all
+carry `Privilege: call,all`, and Asterisk only delivers an event when the
+user may read **every** privilege it lists. With `read = system,all` the
+`call` privilege is missing and **no call event arrives at all**. Use
+`read = system,call,all` (or simply `read = all`).
 
 The schema is in [`sql/create_tables.sql`](sql/create_tables.sql):
 
