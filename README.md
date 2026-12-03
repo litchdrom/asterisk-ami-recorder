@@ -28,6 +28,11 @@ AMI Newchannel ──► channel matches asterisk.detectionm ──► call sess
 | Python | 3.9+ on the Asterisk host (3.11 recommended) |
 | MANGO OFFICE | the "Речевая аналитика / Распознавание разговоров / Офлайн-скоринг" services enabled and an API key + sign |
 
+Both AMI vocabularies are understood: the old `Dial` event with its
+`SubEvent` and the `Bridge`/`Link`/`Unlink` events, and the newer
+`DialBegin`/`DialState`/`DialEnd` and
+`BridgeCreate`/`BridgeEnter`/`BridgeLeave`/`BridgeDestroy` events.
+
 Check the AMI action first:
 
 ```console
@@ -214,6 +219,35 @@ before.
 The column also fixes the MANGO lookup: `--check-crmid` finds the employee of
 `SIP/00607` by the extension `307`, so the row is checked against the right
 user id instead of being reported as unknown.
+
+#### The channel has to be the name that Asterisk gives the channel
+
+The `channel` column is matched against the **channel name of the running
+call**, not against the device behind it.  A peer that is dialled through a
+pattern (`Dial(SIP/sev_porno/89110840162)`) creates the channel
+`SIP/sev_porno-00002067` — the device id of the registration
+(`59ed66490fad3c652f21c07a6ec54bfa@…`) never appears in a channel name and
+can therefore never match.
+
+Three ways to write the channel, all of them work:
+
+| `channel` | matches |
+|---|---|
+| `SIP/sev_porno` | the base name of `SIP/sev_porno-00002067` |
+| `SIP/sev*` | every channel that starts with `SIP/sev` (glob) |
+| `SIP/sev_porno-00002067` | exactly this channel (the uniqueid changes) |
+
+The service logs the rows of the table at startup and every channel that
+matches no row (at DEBUG level), so a mismatch is visible in the log:
+
+```
+INFO  detection row: channel=SIP/sev_porno          crmid=2313123      extension=1010
+DEBUG channel SIP/1010-00002066 matches no row of the detection table
+```
+
+A pattern in `config.yaml` (`detection.network_channel_patterns`) does **not**
+detect anything: it only classifies the direction of a channel that the
+table has already found.
 
 ### Direction, `from` and `to`
 

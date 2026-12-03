@@ -1994,6 +1994,123 @@ def test_ami_command_list() -> None:
     print("ok  the AMI command list is parsed")
 
 
+def test_modern_ami_events() -> None:
+    """Asterisk 13+: DialBegin/DialState and BridgeCreate/BridgeEnter.
+
+    The event names of the newer Asterisk versions are different from the
+    old ones, and the headers of the dial events too.
+    """
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            cfg = _config(directory)
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [DetectionRow(channel="SIP/sev_porno", crmid=22)]
+
+            async def event(**headers):
+                await service.on_event(service.manager, Message(headers))
+
+            # the employee dials the peer
+            await event(
+                Event="Newchannel",
+                Channel="SIP/1010-00002066",
+                CallerIDNum="78126007007",
+                ConnectedLineNum="<unknown>",
+                Context="tech_unite",
+                Exten="89110840162",
+                Uniqueid="1796319272.15219",
+                Linkedid="1796319272.15219",
+            )
+            await event(
+                Event="Newchannel",
+                Channel="SIP/sev_porno-00002067",
+                CallerIDNum="89110840162",
+                ConnectedLineNum="78126007007",
+                Context="sev_porno_in",
+                Exten="s",
+                Uniqueid="1796319272.15220",
+                Linkedid="1796319272.15219",
+            )
+            assert "SIP/sev_porno-00002067" in service.sessions, service.sessions
+
+            # DialBegin: Channel -> DestChannel
+            await event(
+                Event="DialBegin",
+                Channel="SIP/1010-00002066",
+                DestChannel="SIP/sev_porno-00002067",
+                CallerIDNum="8126007007",
+                ConnectedLineNum="<unknown>",
+                DestCallerIDNum="89110840162",
+                DestConnectedLineNum="8126007007",
+                DialString="sev_porno/89110840162",
+                Uniqueid="1796319272.15219",
+            )
+            assert service.dial_edges, service.dial_edges
+            source, destination, caller, connected = service.dial_edges[0]
+            assert source == "SIP/1010-00002066", source
+            assert destination == "SIP/sev_porno-00002067", destination
+            assert connected == "89110840162", connected
+
+            # the direction of the peer leg: it was dialled, so it is IN
+            session = service.sessions["SIP/sev_porno-00002067"]
+            assert session.dial_direction == "IN", session.dial_direction
+            assert session.peer == "SIP/1010-00002066", session.peer
+
+            # DialState must not add the same edge again
+            await event(
+                Event="DialState",
+                Channel="SIP/1010-00002066",
+                DestChannel="SIP/sev_porno-00002067",
+                DialStatus="RINGING",
+            )
+            assert len(service.dial_edges) == 1, service.dial_edges
+
+            # the bridge: create, both channels enter, both leave
+            await event(
+                Event="BridgeCreate",
+                BridgeUniqueid="e409f898-5b54-48d8-845b-ccbfdd50db64",
+                BridgeType="basic",
+            )
+            await event(
+                Event="BridgeEnter",
+                BridgeUniqueid="e409f898-5b54-48d8-845b-ccbfdd50db64",
+                Channel="SIP/sev_porno-00002067",
+                BridgeNumChannels="1",
+            )
+            await event(
+                Event="BridgeEnter",
+                BridgeUniqueid="e409f898-5b54-48d8-845b-ccbfdd50db64",
+                Channel="SIP/1010-00002066",
+                BridgeNumChannels="2",
+            )
+            await asyncio.sleep(0)  # the recorder is attached in a task
+            await event(
+                Event="BridgeLeave",
+                BridgeUniqueid="e409f898-5b54-48d8-845b-ccbfdd50db64",
+                Channel="SIP/1010-00002066",
+            )
+            await event(
+                Event="BridgeLeave",
+                BridgeUniqueid="e409f898-5b54-48d8-845b-ccbfdd50db64",
+                Channel="SIP/sev_porno-00002067",
+            )
+            await event(
+                Event="BridgeDestroy",
+                BridgeUniqueid="e409f898-5b54-48d8-845b-ccbfdd50db64",
+            )
+
+            # the peer leg was bridged, so a recorder was attached to it
+            actions = service.manager.actions
+            assert actions, "no MixMonitor action was sent"
+            assert actions[0]["Action"] == "MixMonitor", actions
+            assert actions[0]["Channel"] == "SIP/sev_porno-00002067", actions
+
+    asyncio.run(scenario())
+    print("ok  the modern AMI events are understood")
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     test_raw_to_wav()
@@ -2030,6 +2147,7 @@ def main() -> int:
     test_fingerprint_hides_the_secret()
     test_doctor_reads_the_env_file()
     test_ami_command_list()
+    test_modern_ami_events()
     print("\nall smoke tests passed")
     return 0
 

@@ -233,6 +233,9 @@ class RecorderService:
         self.leg_direction: Dict[str, Tuple[str, str]] = {}
         # every Dial edge of the PBX: (source, destination, caller id, connected line)
         self.dial_edges: List[Tuple[str, str, str, str]] = []
+        # bridge id -> the channels that are in it (the newer Asterisk names
+        # the bridge and lets the channels join one by one)
+        self.bridges: Dict[str, Set[str]] = {}
         self._tasks: set = set()
 
     # ------------------------------------------------------------- lifecycle
@@ -348,10 +351,12 @@ class RecorderService:
                 self._on_new_channel(message)
             elif event == "Newstate":
                 self._on_new_state(message)
-            elif event == "Dial":
-                self._on_dial(message)
+            elif event in ("Dial", "DialBegin", "DialState", "DialEnd"):
+                self._on_dial(message, event)
             elif event in ("Bridge", "Link", "Unlink"):
                 self._on_bridge(event, message)
+            elif event in ("BridgeCreate", "BridgeEnter", "BridgeLeave", "BridgeDestroy"):
+                self._on_bridge_modern(event, message)
             elif event == "Hangup":
                 self._on_hangup(message)
         except Exception:
@@ -429,18 +434,31 @@ class RecorderService:
         if state == "4" or desc == "up":
             self._spawn(self._start_recording(session))
 
-    def _on_dial(self, message) -> None:
-        source = _header(message, "Source")
-        destination = _header(message, "Destination")
+    def _on_dial(self, message, event: str = "Dial") -> None:
+        """A dial edge of the PBX.
+
+        Older Asterisk versions send one ``Dial`` event with a ``SubEvent``
+        (Begin, Answer, ...).  Newer ones split it into ``DialBegin``,
+        ``DialState`` and ``DialEnd`` and name the legs ``Channel`` and
+        ``DestChannel``.
+        """
+
+        source = _header_any(message, "Source", "Channel")
+        destination = _header_any(message, "Destination", "DestChannel")
         caller = _header(message, "CallerIDNum")
-        connected = _header(message, "ConnectedLineNum")
-        sub_event = _header(message, "SubEvent")
+        connected = _header_any(
+            message, "DestCallerIDNum", "ConnectedLineNum"
+        )
+        sub_event = _header(message, "SubEvent") or _header(message, "DialStatus")
+        # the edge itself is only remembered once
+        is_begin = event in ("Dial", "DialBegin")
 
         # Remember every Dial edge of the PBX: the direction of the call is
         # derived from the leg the call came from, and a Local channel is never
         # that leg (it is only the middle of the call).
         if source and destination:
-            self.dial_edges.append((source, destination, caller, connected))
+            if is_begin:
+                self.dial_edges.append((source, destination, caller, connected))
             self.leg_direction[source] = ("OUT", f"dial:{sub_event or 'Begin'}")
             self.leg_direction[destination] = ("IN", f"dial:{sub_event or 'Begin'}")
 
@@ -496,6 +514,52 @@ class RecorderService:
                 else f"peer:{second}:{second_uid}"
             )
             self._spawn(self._bridge_leg(session, second, key, state))
+
+    def _on_bridge_modern(self, event: str, message) -> None:
+        """The bridge events of the newer Asterisk versions.
+
+        ``BridgeCreate`` names the bridge (a UUID), ``BridgeEnter`` and
+        ``BridgeLeave`` tell which channel joined it, ``BridgeDestroy``
+        closes it.  The old ``Bridge`` event with its ``Bridgestate`` and
+        its ``Channel1``/``Channel2`` is not sent any more.
+        """
+
+        bridge_id = _header_any(
+            message, "BridgeUniqueid", "BridgeUniqueId", "BridgeID"
+        )
+        if not bridge_id:
+            return
+        key = f"bridge:{bridge_id}"
+
+        if event == "BridgeCreate":
+            self.bridges[bridge_id] = set()
+            return
+        if event == "BridgeDestroy":
+            self.bridges.pop(bridge_id, None)
+            return
+
+        channel = _header(message, "Channel")
+        if not channel:
+            return
+        channels = self.bridges.setdefault(bridge_id, set())
+
+        if event == "BridgeEnter":
+            channels.add(channel)
+            session = self.sessions.get(channel)
+            if session is None:
+                return
+            peer = next((item for item in channels if item != channel), "")
+            if peer and not session.peer:
+                session.peer = peer
+            self._spawn(self._bridge_leg(session, peer, key, "link"))
+            return
+
+        if event == "BridgeLeave":
+            channels.discard(channel)
+            session = self.sessions.get(channel)
+            if session is None:
+                return
+            self._spawn(self._bridge_leg(session, "", key, "unlink"))
 
     async def _bridge_leg(
         self, session: CallSession, peer: str, key: str, state: str
