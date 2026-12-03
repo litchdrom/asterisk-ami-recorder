@@ -141,7 +141,7 @@ def main(argv=None) -> int:
         )
         return 2
 
-    lines, status = doctor(
+    status = doctor(
         mango_cfg,
         endpoint=endpoint,
         payload=payload,
@@ -151,7 +151,6 @@ def main(argv=None) -> int:
         wait=args.wait,
         send=not args.no_request,
     )
-    print("\n".join(lines))
     return status
 
 

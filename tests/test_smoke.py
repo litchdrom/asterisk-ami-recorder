@@ -1896,6 +1896,53 @@ def test_fingerprint_hides_the_secret() -> None:
     assert diagnose.fingerprint("") == "(empty)"
 
 
+def test_doctor_reads_the_env_file() -> None:
+    """The doctor finds the secrets and writes its report while it runs."""
+
+    import os
+
+    from mango_recorder.config import mango_config_from_file
+    from mango_recorder.diagnose import doctor
+
+    saved = dict(os.environ)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            (directory / "config.yaml").write_text(
+                "mango:\n"
+                '  api_key: "${MANGO_API_KEY}"\n'
+                '  api_salt: "${MANGO_API_SALT}"\n',
+                encoding="utf-8",
+            )
+            (directory / ".env").write_text(
+                "MANGO_API_KEY=test-key\nMANGO_API_SALT=test-salt\n", encoding="utf-8"
+            )
+
+            cfg = mango_config_from_file(directory / "config.yaml")
+            assert cfg.api_key == "test-key", cfg.api_key
+            assert cfg.api_salt == "test-salt", cfg.api_salt
+
+            # the report is written while it happens, not at the very end
+            lines = []
+            status = doctor(cfg, send=False, write=lines.append)
+            assert status == 0
+            assert any("MANGO OFFICE API diagnosis" in line for line in lines), lines
+            # the secrets never appear in the report
+            assert not any("test-key" in line for line in lines), lines
+
+            # without a mango section the environment is used
+            (directory / "plain.yaml").write_text(
+                "mysql:\n  user: recorder\n", encoding="utf-8"
+            )
+            os.environ["MANGO_API_KEY"] = "env-key"
+            cfg = mango_config_from_file(directory / "plain.yaml")
+            assert cfg.api_key == "env-key", cfg.api_key
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+    print("ok  doctor reads the env file")
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     test_raw_to_wav()
@@ -1930,6 +1977,7 @@ def main() -> int:
     test_unauthorized_blocks_the_client()
     test_verdicts()
     test_fingerprint_hides_the_secret()
+    test_doctor_reads_the_env_file()
     print("\nall smoke tests passed")
     return 0
 

@@ -423,21 +423,29 @@ def doctor(
     tls_max: str = "",
     wait: int = 0,
     send: bool = True,
-) -> Tuple[List[str], int]:
-    """The report of one signed request (and the local checks around it)."""
+    write: Optional[Any] = None,
+) -> int:
+    """The report of one signed request (and the local checks around it).
 
-    lines: List[str] = []
-    add = lines.append
+    Everything is written while it happens - the report must not wait for
+    the end of the run, otherwise a long ``--wait`` looks like a hang.
+    """
+
+    def emit(text: str = "") -> None:
+        if write is None:
+            print(text, flush=True)
+        else:
+            write(text)
 
     users_url = MangoClient(cfg, logging.getLogger("mango_recorder.diagnose")).users_url
 
-    add("MANGO OFFICE API diagnosis")
-    add("===========================")
-    add(f"upload url:    {cfg.url}")
-    add(f"staff list:    {users_url}")
-    add(f"api key:       {fingerprint(cfg.api_key)}")
-    add(f"api salt:      {fingerprint(cfg.api_salt)}")
-    add(f"static sign:   {'yes' if cfg.sign else 'no (it is calculated)'}")
+    emit("MANGO OFFICE API diagnosis")
+    emit("===========================")
+    emit(f"upload url:    {cfg.url}")
+    emit(f"staff list:    {users_url}")
+    emit(f"api key:       {fingerprint(cfg.api_key)}")
+    emit(f"api salt:      {fingerprint(cfg.api_salt)}")
+    emit(f"static sign:   {'yes' if cfg.sign else 'no (it is calculated)'}")
 
     if endpoint == "users":
         url = users_url
@@ -447,23 +455,25 @@ def doctor(
         body = payload if payload is not None else {}
 
     if not send:
-        add("")
-        add("no request was sent (--no-request).")
-        return lines, 0
+        emit("")
+        emit("no request was sent (--no-request).")
+        return 0
 
     if wait > 0:
-        add("")
-        add(f"waiting {wait} s, so that the block of MANGO is over ...")
+        emit("")
+        emit(f"waiting {wait} s, so that the block of MANGO is over ...")
+        emit("(Ctrl+C aborts - no request was sent yet)")
         time.sleep(wait)
 
     json_body = serialize(body)
-    add("")
-    add(f"request:       POST {url}")
-    add(f"body:          {json_body}")
-    add(
+    emit("")
+    emit(f"request:       POST {url}")
+    emit(f"body:          {json_body}")
+    emit(
         "sign:          sha256(api_key + json + api_salt) = "
         f"{sign_body(cfg.api_key, cfg.api_salt, json_body)[:16]}..."
     )
+    emit("sending ...")
 
     result = probe(
         url,
@@ -475,25 +485,25 @@ def doctor(
         tls_max=tls_max,
     )
 
-    add(f"elapsed:       {result.elapsed:.2f} s")
+    emit(f"elapsed:       {result.elapsed:.2f} s")
     if result.local_ip:
-        add(f"source ip:     {result.local_ip}")
+        emit(f"source ip:     {result.local_ip}")
     if result.tls_version:
-        add(f"tls:           {result.tls_version} {result.tls_cipher}".rstrip())
-    add(f"status:        HTTP {result.status} {result.reason}".rstrip())
+        emit(f"tls:           {result.tls_version} {result.tls_cipher}".rstrip())
+    emit(f"status:        HTTP {result.status} {result.reason}".rstrip())
     if result.body:
-        add(f"body:          {result.body}")
+        emit(f"body:          {result.body}")
 
     verdict = classify(result)
-    add("")
-    add(f"-> {verdict.title} [{verdict.code}]")
+    emit("")
+    emit(f"-> {verdict.title} [{verdict.code}]")
     for item in verdict.details:
         if item:
-            add(f"   {item}")
+            emit(f"   {item}")
     if verdict.steps:
-        add("")
-        add("what to do:")
+        emit("")
+        emit("what to do:")
         for step in verdict.steps:
-            add(f"   - {step}")
+            emit(f"   - {step}")
 
-    return lines, (0 if verdict.code == "ok" else 1)
+    return 0 if verdict.code == "ok" else 1

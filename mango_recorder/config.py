@@ -402,4 +402,18 @@ def mango_config_from_file(
     section = raw.get("mango") or {}
     if not isinstance(section, dict):
         raise ConfigError("the mango section of the config file must be a mapping")
-    return _section(MangoConfig, _expand_env(section))
+    cfg = _section(MangoConfig, _expand_env(section))
+
+    # The environment is the fallback: a config file without a mango section
+    # still works when MANGO_API_KEY / MANGO_API_SALT are exported.
+    if not cfg.api_key:
+        cfg.api_key = os.environ.get("MANGO_API_KEY", "")
+    if not cfg.api_salt:
+        cfg.api_salt = os.environ.get("MANGO_API_SALT", "")
+    base = os.environ.get("MANGO_BASE_URL", "").rstrip("/")
+    if base and "url" not in section:
+        cfg.url = f"{base}/offline_record/recognize"
+    users_url = os.environ.get("MANGO_USERS_URL", "")
+    if users_url and not cfg.users_url:
+        cfg.users_url = users_url
+    return cfg

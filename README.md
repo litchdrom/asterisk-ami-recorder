@@ -625,7 +625,13 @@ python3 scripts/mango_doctor.py --config config.yaml --no-request
 The doctor prints the URL, the fingerprint of the two secrets (never the
 secrets themselves), the IP address this host uses to reach the API, the
 negotiated TLS version, the status, the **complete body** of the answer and
-what to do next.
+what to do next.  The report is written **while it runs**, so a long
+`--wait` stays visible; the exit code is 0 when the API accepted the request
+and 1 otherwise.
+
+The secrets are read from the environment or from the `.env` next to the
+config file - the `mango:` section of the config file may be missing
+completely, `MANGO_API_KEY` and `MANGO_API_SALT` are enough.
 
 The recorder does the same: the body of the answer is in the log line and in
 the `error` column of the calls table, and after a 401 the client waits

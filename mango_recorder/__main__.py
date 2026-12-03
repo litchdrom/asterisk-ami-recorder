@@ -200,7 +200,7 @@ def _doctor(cfg: MangoConfig, args) -> int:
             return 2
 
     endpoint = "recognition" if args.wav else "users"
-    lines, status = doctor(
+    return doctor(
         cfg,
         endpoint=endpoint,
         payload=payload,
@@ -210,8 +210,6 @@ def _doctor(cfg: MangoConfig, args) -> int:
         wait=args.wait,
         send=not args.no_request,
     )
-    print("\n".join(lines))
-    return status
 
 
 def main(argv=None) -> int:
