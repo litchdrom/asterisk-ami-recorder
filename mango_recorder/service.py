@@ -77,6 +77,13 @@ def _header(message, key: str, default: str = "") -> str:
     return str(value)
 
 
+def _clean(value: str) -> str:
+    """Asterisk writes "<unknown>" when it does not know a value."""
+
+    value = (value or "").strip()
+    return "" if value == "<unknown>" else value
+
+
 def _header_any(message, *keys: str) -> str:
     """The first header that is present.
 
@@ -374,7 +381,7 @@ class RecorderService:
             ("exten", "Exten"),
             ("linkedid", "Linkedid"),
         ):
-            value = _header(message, header)
+            value = _clean(_header(message, header))
             if value:
                 info[key] = value
 
@@ -388,7 +395,9 @@ class RecorderService:
         row = self.table.match(channel)
         if row is None:
             self.log.debug(
-                "channel %s matches no row of the detection table", channel
+                "channel %s matches no row of the detection table (rows: %s)",
+                channel,
+                ", ".join(item.channel for item in self.table.rows) or "none",
             )
             return
         if channel in self.sessions:
@@ -399,9 +408,10 @@ class RecorderService:
             channel=channel,
             row=row,
             created_at=_utcnow(),
-            caller_id=info.get("caller_id", "") or _header(message, "CallerIDNum"),
+            caller_id=info.get("caller_id", "")
+            or _clean(_header(message, "CallerIDNum")),
             connected_line=info.get("connected_line", "")
-            or _header(message, "ConnectedLineNum"),
+            or _clean(_header(message, "ConnectedLineNum")),
             uniqueid=_header(message, "Uniqueid"),
             account_code=_header(message, "AccountCode"),
             context=_header(message, "Context"),
@@ -410,10 +420,12 @@ class RecorderService:
         )
         self.sessions[channel] = session
         self.log.info(
-            "call detected on %s (crmid=%s, caller=%s)",
+            "call detected on %s (crmid=%s, caller=%s, extension=%s, kind=%s)",
             channel,
             row.crmid,
             session.caller_id or "?",
+            getattr(row, "extension", "") or "-",
+            self._row_kind(row, channel),
         )
 
         peer = self._local_peer(channel)
@@ -963,6 +975,26 @@ class RecorderService:
 
         return False
 
+    def _row_kind(self, row, channel: str) -> str:
+        """What the detection table says about a channel.
+
+        extension - the channel is the extension of the employee
+        peer      - the channel is a peer that belongs to the employee
+                    (the peer 00607 belongs to 307)
+        network   - the channel is a trunk, there is no employee behind it
+        unknown   - the table has no extension column
+        """
+
+        if row is None or "extension" not in self.table.columns:
+            return "unknown"
+        extension = (getattr(row, "extension", "") or "").strip()
+        if not extension:
+            return "network"
+        number = channel_number(channel)
+        if number is None or number == extension:
+            return "extension"
+        return "peer"
+
     def _classify_origin(self, origin: str) -> str:
         """What kind of leg the call came from.
 
@@ -979,14 +1011,9 @@ class RecorderService:
         # The detection table knows best: a row with an extension that is not
         # the number of the channel is a peer (00607 belongs to 307), a row
         # without an extension is a trunk.
-        row = self.table.match(origin)
-        if row is not None and "extension" in self.table.columns:
-            extension = (getattr(row, "extension", "") or "").strip()
-            if not extension:
-                return "network"
-            if number is None or number == extension:
-                return "extension"
-            return "peer"
+        kind = self._row_kind(self.table.match(origin), origin)
+        if kind != "unknown":
+            return kind
 
         extension_ranges = parse_number_ranges(detection.extension_number_ranges)
         peer_ranges = parse_number_ranges(detection.peer_number_ranges)
@@ -1017,6 +1044,11 @@ class RecorderService:
         terminal = self._terminal_connected(session)
         if terminal:
             return terminal
+        # The channel that placed the call: the far end of that edge is the
+        # number that was dialled (DestCallerIDNum of the dial event).
+        for source, _destination, _caller, connected in self.dial_edges:
+            if self._leg(source) == self._leg(session.channel) and connected:
+                return connected
         return session.connected_line or ""
 
     def _peer_decision(self, session: CallSession) -> Optional[Tuple[str, str]]:

@@ -2111,6 +2111,59 @@ def test_modern_ami_events() -> None:
     print("ok  the modern AMI events are understood")
 
 
+def test_channel_matching_by_number() -> None:
+    """The table may name a channel by its number only ("1010")."""
+
+    cfg = _config(Path("."))
+    table = DetectionTable(cfg, LOG)
+    table.rows = [
+        DetectionRow(channel="00607", crmid=11, extension="307"),
+        DetectionRow(channel="1010", crmid=22, extension="1010"),
+    ]
+
+    # the number of the channel is enough
+    assert table.match("SIP/1010-00002068").crmid == 22
+    assert table.match("PJSIP/00607-00000009").crmid == 11
+    assert table.match("Local/1010@detection-00000001").crmid == 22
+
+    # a channel with another number belongs to nobody
+    assert table.match("SIP/307-00000001") is None
+    assert table.match("SIP/sev_porno-00002069") is None
+    print("ok  channel matching by number")
+
+
+def test_unknown_is_not_a_number() -> None:
+    """Asterisk writes "<unknown>" when it does not know the number."""
+
+    from mango_recorder.service import RecorderService
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _config(Path(tmp))
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [DetectionRow(channel="SIP/1010", crmid=11)]
+
+            await service.on_event(
+                service.manager,
+                Message(
+                    {
+                        "Event": "Newchannel",
+                        "Channel": "SIP/1010-00000001",
+                        "CallerIDNum": "<unknown>",
+                        "ConnectedLineNum": "<unknown>",
+                        "Uniqueid": "1699999999.7",
+                    }
+                ),
+            )
+            session = service.sessions["SIP/1010-00000001"]
+            assert session.caller_id == "", session.caller_id
+            assert session.connected_line == "", session.connected_line
+
+    asyncio.run(scenario())
+    print("ok  <unknown> is not a number")
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     test_raw_to_wav()
@@ -2148,6 +2201,8 @@ def main() -> int:
     test_doctor_reads_the_env_file()
     test_ami_command_list()
     test_modern_ami_events()
+    test_channel_matching_by_number()
+    test_unknown_is_not_a_number()
     print("\nall smoke tests passed")
     return 0
 

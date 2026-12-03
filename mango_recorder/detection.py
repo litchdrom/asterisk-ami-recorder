@@ -299,7 +299,15 @@ class DetectionTable:
     # -------------------------------------------------------------- matching
 
     def match(self, channel_name: str) -> Optional[DetectionRow]:
-        """Find the detection row that owns ``channel_name``."""
+        """Find the detection row that owns ``channel_name``.
+
+        Four ways to write the channel of a row, all of them work:
+
+        * ``SIP/1010``  - the base name of ``SIP/1010-00000001``
+        * ``1010``      - only the number of the channel
+        * ``SIP/sev*``  - a glob
+        * ``SIP/1010-00000001`` - exactly this channel
+        """
 
         if not channel_name or not self.rows:
             return None
@@ -317,6 +325,16 @@ class DetectionTable:
             for row in self.rows:
                 if base_channel(row.channel) == base:
                     return row
+
+        if mode in ("auto", "number"):
+            # The table often names the channel by its number only ("1010",
+            # "00607"), while Asterisk names it "SIP/1010-00000001".
+            number = channel_number(channel)
+            if number:
+                for row in self.rows:
+                    row_number = channel_number(row.channel)
+                    if row_number and row_number == number:
+                        return row
 
         if mode in ("auto", "glob"):
             for row in self.rows:

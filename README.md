@@ -234,6 +234,7 @@ Three ways to write the channel, all of them work:
 | `channel` | matches |
 |---|---|
 | `SIP/sev_porno` | the base name of `SIP/sev_porno-00002067` |
+| `1010` | every channel whose number is 1010 (`SIP/1010-00002068`) |
 | `SIP/sev*` | every channel that starts with `SIP/sev` (glob) |
 | `SIP/sev_porno-00002067` | exactly this channel (the uniqueid changes) |
 
@@ -242,7 +243,7 @@ matches no row (at DEBUG level), so a mismatch is visible in the log:
 
 ```
 INFO  detection row: channel=SIP/sev_porno          crmid=2313123      extension=1010
-DEBUG channel SIP/1010-00002066 matches no row of the detection table
+DEBUG channel SIP/1010-00002066 matches no row of the detection table (rows: 00607, 1010)
 ```
 
 A pattern in `config.yaml` (`detection.network_channel_patterns`) does **not**
