@@ -73,6 +73,47 @@ def _check_database(cfg: AppConfig, log: logging.Logger) -> int:
     return 0
 
 
+def _check_recording_dirs(cfg: AppConfig, log: logging.Logger) -> int:
+    """Where the recordings are written and where they are looked for."""
+
+    import os
+
+    from .service import asterisk_monitored_dir
+
+    monitored = asterisk_monitored_dir(cfg.recording.asterisk_conf)
+    directories = [
+        cfg.recording.directory,
+        *(cfg.recording.extra_directories or ()),
+        monitored,
+    ]
+
+    log.info("recording directory: %s", cfg.recording.directory)
+    if monitored:
+        log.info("asterisk monitored directory: %s", monitored)
+    else:
+        log.warning(
+            "the monitored directory of Asterisk is unknown: %s could not be read",
+            cfg.recording.asterisk_conf,
+        )
+
+    status = 0
+    seen = []
+    for path in directories:
+        if not path or path in seen:
+            continue
+        seen.append(path)
+        directory = Path(path)
+        if not directory.is_dir():
+            log.error("the directory %s does not exist", directory)
+            status = 1
+        elif not os.access(directory, os.W_OK):
+            log.error("the directory %s cannot be written by this user", directory)
+            status = 1
+        else:
+            log.info("the directory %s is ready", directory)
+    return status
+
+
 async def _check_ami(cfg: AppConfig, log: logging.Logger) -> int:
     loop = asyncio.get_running_loop()
     manager = Manager(
@@ -316,7 +357,9 @@ def main(argv=None) -> int:
             return status
         if args.dump_table and not args.check:
             return 0
-        return _run_ami_check(cfg, log)
+        dirs = _check_recording_dirs(cfg, log)
+        ami = _run_ami_check(cfg, log)
+        return ami or dirs
 
     service = RecorderService(cfg, log)
     try:

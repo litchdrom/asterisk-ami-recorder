@@ -13,6 +13,8 @@ AMI Newchannel ──► channel matches asterisk.detectionm ──► call sess
         │
         ├─ Newstate(Up) / Dial(Answer) / Bridge ──► AMI MixMonitor on the channel
         │                                                 (stereo: r()+t() or D)
+        ├─ HangupRequest / SoftHangupRequest ──► AMI StopMixMonitor on the
+        │                                                 channel (it still lives)
         ├─ Hangup ──► convert to a stereo WAV ──► POST /vpbx/offline_record/recognize
         │                                                 └─► delete the files
         └─ audit.jsonl: start/stop time, direction, described channel (a/b), result
@@ -178,6 +180,9 @@ chmod 750 /var/spool/asterisk/monitor
 | `detection.peer_outbound_digit_lengths` | the length of the dialled number that means "the call went out" |
 | `detection.peer_internal_digit_lengths` | the length of the dialled number that means "an internal call" |
 | `recording.directory` | Asterisk monitor spool directory |
+| `recording.asterisk_conf` | the `asterisk.conf` of the PBX — the monitored directory is read from it |
+| `recording.extra_directories` | other directories that are searched for the recording files |
+| `recording.search_spool` | the last resort: the whole spool of Asterisk is searched (`true`/`false`) |
 | `recording.mode` | `split` (r/t files → stereo WAV) or `interleave` (`.raw` with `D` → stereo WAV) |
 | `recording.start_on` | `answered` (default) or `created` |
 | `recording.split_on_transfer` | `true` = every leg of a transferred call is recorded on its own |
@@ -380,6 +385,53 @@ If the described channel of such a call is the trunk leg itself
 `direction` column of that row, or use the `dial` rule
 (`detection.direction_rule: dial`), which decides from the role the channel
 had in the `Dial` event: source → `OUT`, destination → `IN`.
+
+### Where the recordings are looked for
+
+Asterisk writes the files of `MixMonitor` into its **monitored directory**
+(`asterisk.conf`, `[directories] monitored => …`). The recorder does not have to
+stand in that directory — the files are searched in this order:
+
+1. `recording.directory` (the directory of the recorder)
+2. `recording.extra_directories`
+3. the monitored directory of the PBX, read from `recording.asterisk_conf`
+4. the `YYYY/MM/DD` subdirectories of the three directories above
+5. the whole spool of Asterisk (`recording.search_spool`), as the last resort
+
+A file is also found when Asterisk has added an extension to the name
+(`…-rx.wav` → `…-rx.wav.wav`). The directories are written to the log at
+startup:
+
+```
+INFO recording directory: /var/spool/asterisk/monitor
+INFO asterisk monitored directory: /var/spool/asterisk/monitor
+```
+
+If the files are not there, the log says where they were looked for and what
+each directory holds:
+
+```
+WARNING the recording files of SIP/1010-00002074 are not there: mango_406797983_632170215240-rx.wav, …
+WARNING   /var/spool/asterisk/monitor: 3 file(s): mango_406797983_632170215240-rx.wav.wav, …
+```
+
+### The recorder is stopped before the channel is gone
+
+Asterisk destroys a channel a few milliseconds after the bridge is left. A
+`StopMixMonitor` that arrives after that is answered with **“No such channel”**,
+and the WAV file is never finished. The recorder therefore stops the recorder
+as soon as the channel **asks** to hang up (`HangupRequest`,
+`SoftHangupRequest`) and when it leaves the bridge — while the channel still
+exists. The log shows it:
+
+```
+INFO  the channel SIP/1010-00002074 hangs up, stopping the recorder
+INFO  recording stopped on SIP/1010-00002074
+```
+
+If the channel is already gone, Asterisk closes the recorder with the channel
+and writes the files itself; the log then says so, and the recorder waits for
+the files (`recording.wait_for_file_seconds`).
 
 ### Legs: a transfer is a new record
 
@@ -692,7 +744,10 @@ longer.
 |---|---|
 | `this Asterisk does not expose the MixMonitor AMI action` | Asterisk < 11 or the AMI user lacks the privilege |
 | `MixMonitor rejected ... Permission denied` | the `MixMonitor` action needs the `system` or `all` privilege (`manager.conf`: `allow = system,all`) |
-| `recording files not ready` | Asterisk did not flush the file, or the service user cannot read the monitor directory |
+| `recording files not ready` | Asterisk did not flush the file, or the service user cannot read the monitor directory — the log names every directory that was searched |
+| `the recording files of … are not there` | Asterisk writes into another directory than the one of the recorder: the log lists what every directory holds, see [Where the recordings are looked for](#where-the-recordings-are-looked-for) |
+| `StopMixMonitor rejected … No such channel` | the channel was already destroyed — the recorder stops it earlier now, at the hangup request; the files are flushed by Asterisk itself |
+| `the channel … was already destroyed, Asterisk flushes the recording itself` | the same, only a note: the files are waited for |
 | `upload failed ... 3129` | a mono file was sent; check `recording.mode` and `mango.diarization` |
 | `upload failed ... 3300` | `crmid` is not a known MANGO user/member id — `--check-crmid` shows which rows are wrong |
 | `upload failed ... HTTP 413` | the file is over the 100 MB limit, or the call was longer than 30 min |
@@ -743,5 +798,7 @@ matching, the payload and the MANGO signature (including that the bytes that
 are signed are the bytes that go on the wire), the staff list parsing and its
 signature, the `crmid` check, the calls store and both recording modes, the
 answer of the API (the body of a 401 or of a 3xxx answer is kept) and the
-block that follows a 401.
+block that follows a 401 — and the two things that make a recording work on a
+live PBX: the recorder is stopped **while the channel still exists**, and the
+files are found in the monitored directory of Asterisk.
 

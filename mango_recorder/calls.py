@@ -25,6 +25,14 @@ STATUS_FAILED = "failed"
 STATUS_SKIPPED = "skipped"
 
 
+def _duration(start, stop) -> Optional[float]:
+    """The length of a call in seconds."""
+
+    if not start or not stop:
+        return None
+    return (stop - start).total_seconds()
+
+
 @dataclass
 class StoredCall:
     """One row of the calls table."""
@@ -134,14 +142,21 @@ class CallStore:
         json_body: str,
         wav_file: str,
         status: str = STATUS_PENDING,
+        leg=None,
     ) -> Optional[int]:
-        """Insert the call as pending and return its row id."""
+        """Insert the call as pending and return its row id.
+
+        The leg is the copy of the call that is uploaded.  It is passed
+        separately, because the call may already have gone on to its next
+        leg while the upload is running.
+        """
 
         if not self.available and not self.check():
             return None
         try:
-            started = session.started_at or session.created_at
-            stopped = session.stopped_at
+            started = getattr(leg, "started_at", None) or session.started_at
+            started = started or session.created_at
+            stopped = getattr(leg, "stopped_at", None) or session.stopped_at
             row_id = self._run(
                 f"""
                 INSERT INTO {self._table}
@@ -155,7 +170,7 @@ class CallStore:
                     session.channel,
                     session.uniqueid or None,
                     getattr(session, "linkedid", "") or None,
-                    getattr(session, "leg", 1),
+                    getattr(leg, "index", None) or getattr(session, "leg", 1),
                     session.row.crmid,
                     getattr(session.row, "member_id", None),
                     meta.direction,
@@ -164,7 +179,7 @@ class CallStore:
                     meta.to_number,
                     started.replace(tzinfo=None) if started else None,
                     stopped.replace(tzinfo=None) if stopped else None,
-                    session.duration,
+                    _duration(started, stopped),
                     wav_file,
                     status,
                     json_body,

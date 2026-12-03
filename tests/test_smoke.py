@@ -1297,7 +1297,7 @@ def test_internal_call_is_skipped() -> None:
         def __init__(self):
             self.rows = []
 
-        def create(self, session, meta, json_body, wav_file, status="pending"):
+        def create(self, session, meta, json_body, wav_file, status="pending", leg=None):
             self.rows.append((session.channel, meta.direction, status))
             return 7
 
@@ -1594,9 +1594,15 @@ def test_transfer_makes_two_legs() -> None:
         def __init__(self):
             self.rows = []
 
-        def create(self, session, meta, json_body, wav_file, status="pending"):
+        def create(self, session, meta, json_body, wav_file, status="pending", leg=None):
             self.rows.append(
-                (session.channel, meta.direction, status, session.leg, wav_file)
+                (
+                    session.channel,
+                    meta.direction,
+                    status,
+                    getattr(leg, "index", None) or session.leg,
+                    wav_file,
+                )
             )
             return len(self.rows)
 
@@ -2137,11 +2143,11 @@ def test_a_leg_is_uploaded_once() -> None:
             session.files = {"rx": "a.wav", "tx": "b.wav"}
             built = []
 
-            async def fake_wait(paths):
-                return True
+            async def fake_wait(sess, leg):
+                return [Path("a.wav")]
 
-            def fake_build(sess):
-                built.append(sess.leg)
+            def fake_build(sess, leg):
+                built.append(leg.index)
                 return None
 
             service._wait_for_files = fake_wait  # type: ignore[assignment]
@@ -2208,6 +2214,258 @@ def test_unknown_is_not_a_number() -> None:
     print("ok  <unknown> is not a number")
 
 
+def test_the_recorder_is_stopped_while_the_channel_lives() -> None:
+    """The recorder is stopped at the hangup request, not at the hangup.
+
+    Asterisk destroys the channel a few milliseconds after the bridge is
+    left.  A StopMixMonitor that is sent afterwards is answered with "No
+    such channel" and the recording is never flushed.
+    """
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _config(Path(tmp))
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [DetectionRow(channel="SIP/1010", crmid=11)]
+
+            async def event(**headers):
+                await service.on_event(service.manager, Message(headers))
+
+            await event(
+                Event="Newchannel",
+                Channel="SIP/1010-00000001",
+                CallerIDNum="1010",
+                Uniqueid="1699999999.7",
+            )
+            await event(
+                Event="Newstate",
+                Channel="SIP/1010-00000001",
+                ChannelState="4",
+                ChannelStateDesc="Up",
+            )
+            await asyncio.sleep(0)
+            assert service.manager.actions[-1]["Action"] == "MixMonitor"
+
+            # the channel asks to hang up: this is the last moment in which
+            # the recorder can be stopped
+            await event(
+                Event="SoftHangupRequest",
+                Channel="SIP/1010-00000001",
+                Cause="16",
+            )
+
+            stops = [
+                item
+                for item in service.manager.actions
+                if item["Action"] == "StopMixMonitor"
+            ]
+            assert len(stops) == 1, service.manager.actions
+            assert stops[0]["Channel"] == "SIP/1010-00000001", stops
+
+            # the channel is gone now: nothing is stopped a second time
+            await event(
+                Event="Hangup",
+                Channel="SIP/1010-00000001",
+                Cause="16",
+            )
+            stops = [
+                item
+                for item in service.manager.actions
+                if item["Action"] == "StopMixMonitor"
+            ]
+            assert len(stops) == 1, service.manager.actions
+            if service._tasks:
+                await asyncio.gather(*list(service._tasks), return_exceptions=True)
+
+    asyncio.run(scenario())
+    print("ok  the recorder is stopped while the channel lives")
+
+
+def test_the_recorder_is_stopped_when_the_far_end_hangs_up() -> None:
+    """The peer hangs up: our channel dies in the same moment.
+
+    The recorder is stopped then - it is the earliest moment at which the
+    channel is still alive.
+    """
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _config(Path(tmp))
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [DetectionRow(channel="SIP/1010", crmid=11)]
+
+            async def event(**headers):
+                await service.on_event(service.manager, Message(headers))
+
+            await event(
+                Event="Newchannel",
+                Channel="SIP/1010-00000001",
+                CallerIDNum="1010",
+                Uniqueid="1699999999.7",
+                Linkedid="1699999999.7",
+            )
+            await event(
+                Event="Newstate",
+                Channel="SIP/1010-00000001",
+                ChannelState="4",
+            )
+            await asyncio.sleep(0)
+            assert service.manager.actions[-1]["Action"] == "MixMonitor"
+
+            # the far end of the call asks to hang up
+            await event(
+                Event="HangupRequest",
+                Channel="SIP/sev_porno-00000002",
+                Cause="16",
+                Linkedid="1699999999.7",
+            )
+
+            stops = [
+                item
+                for item in service.manager.actions
+                if item["Action"] == "StopMixMonitor"
+            ]
+            assert len(stops) == 1, service.manager.actions
+            assert stops[0]["Channel"] == "SIP/1010-00000001", stops
+
+    asyncio.run(scenario())
+    print("ok  the recorder is stopped when the far end hangs up")
+
+
+def test_the_files_are_found_in_the_monitored_directory() -> None:
+    """Asterisk writes the files into its monitored directory.
+
+    The recorder may look into another directory: the files are found
+    anyway, and the call is uploaded.
+    """
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            monitor = root / "monitor"
+            recorder = root / "recorder"
+            monitor.mkdir()
+            recorder.mkdir()
+
+            conf = root / "asterisk.conf"
+            conf.write_text(
+                "[directories]\n"
+                f"monitored => {monitor}\n"
+                "\n"
+                "[options]\n"
+                "verbose = 3\n",
+                encoding="utf-8",
+            )
+
+            cfg = _config(recorder)
+            cfg.recording.asterisk_conf = str(conf)
+            cfg.recording.search_spool = False
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [DetectionRow(channel="SIP/1010", crmid=11)]
+            service._check_directories()
+            assert service.monitored_dir == str(monitor), service.monitored_dir
+
+            uploads = []
+
+            def fake_upload(path, meta=None, payload=None, json_body=None):
+                uploads.append(Path(path))
+                return UploadResult(ok=True, result_code=1000, request_id=1)
+
+            service.mango.upload = fake_upload  # type: ignore[assignment]
+
+            async def event(**headers):
+                await service.on_event(service.manager, Message(headers))
+
+            await event(
+                Event="Newchannel",
+                Channel="SIP/1010-00000001",
+                CallerIDNum="1010",
+                Uniqueid="1699999999.7",
+            )
+            await event(
+                Event="Newstate",
+                Channel="SIP/1010-00000001",
+                ChannelState="4",
+            )
+            await asyncio.sleep(0)
+
+            action = service.manager.actions[-1]
+            assert action["Action"] == "MixMonitor", action
+            names = [
+                part.split("(", 1)[1].rstrip(")")
+                for part in action["Options"].split(",")
+                if part.startswith(("r(", "t("))
+            ]
+            assert len(names) == 2, names
+
+            # Asterisk writes the files into the monitored directory and
+            # adds an extension to the name
+            def write_mono(path: Path, values) -> None:
+                with wave.open(str(path), "wb") as handle:
+                    handle.setnchannels(1)
+                    handle.setsampwidth(2)
+                    handle.setframerate(8000)
+                    handle.writeframes(
+                        b"".join(struct.pack("<h", value) for value in values)
+                    )
+
+            write_mono(monitor / f"{names[0]}.wav", [1, 2, 3, 4])
+            write_mono(monitor / f"{names[1]}.wav", [10, 20, 30, 40])
+
+            await event(
+                Event="SoftHangupRequest",
+                Channel="SIP/1010-00000001",
+                Cause="16",
+            )
+            await event(
+                Event="Hangup",
+                Channel="SIP/1010-00000001",
+                Cause="16",
+            )
+            if service._tasks:
+                await asyncio.gather(*list(service._tasks), return_exceptions=True)
+
+            assert len(uploads) == 1, uploads
+            assert uploads[0].parent == recorder, uploads[0]
+
+    asyncio.run(scenario())
+    print("ok  the files are found in the monitored directory")
+
+
+def test_the_monitored_directory_is_read_from_asterisk_conf() -> None:
+    """The recorder reads the monitored directory of the PBX."""
+
+    from mango_recorder.service import asterisk_monitored_dir
+
+    with tempfile.TemporaryDirectory() as tmp:
+        conf = Path(tmp) / "asterisk.conf"
+        conf.write_text(
+            "; the comment\n"
+            "[directories]\n"
+            "astetcdir => /var/lib/asterisk\n"
+            "monitored => /var/spool/asterisk/monitor\n"
+            "\n"
+            "[options]\n"
+            "verbose = 3\n",
+            encoding="utf-8",
+        )
+        assert asterisk_monitored_dir(str(conf)) == "/var/spool/asterisk/monitor"
+
+        other = Path(tmp) / "other.conf"
+        other.write_text("[directories]\nmonitored=/srv/monitor\n", encoding="utf-8")
+        assert asterisk_monitored_dir(str(other)) == "/srv/monitor"
+
+        empty = Path(tmp) / "empty.conf"
+        empty.write_text("[options]\nverbose = 3\n", encoding="utf-8")
+        assert asterisk_monitored_dir(str(empty)) == ""
+        assert asterisk_monitored_dir(str(Path(tmp) / "missing.conf")) == ""
+        assert asterisk_monitored_dir("") == ""
+    print("ok  the monitored directory is read from asterisk.conf")
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     test_raw_to_wav()
@@ -2248,6 +2506,10 @@ def main() -> int:
     test_a_leg_is_uploaded_once()
     test_channel_matching_by_number()
     test_unknown_is_not_a_number()
+    test_the_recorder_is_stopped_while_the_channel_lives()
+    test_the_recorder_is_stopped_when_the_far_end_hangs_up()
+    test_the_files_are_found_in_the_monitored_directory()
+    test_the_monitored_directory_is_read_from_asterisk_conf()
     print("\nall smoke tests passed")
     return 0
 

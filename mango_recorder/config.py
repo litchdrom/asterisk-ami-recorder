@@ -75,6 +75,9 @@ class AmiConfig:
     events: str = "on"
     ping_interval: int = 10
     reconnect_timeout: int = 5
+    # Seconds an AMI action may take before it is given up.  The recorder
+    # waits for the answer of Asterisk while it holds the event loop.
+    action_timeout: float = 5.0
 
 
 @dataclass
@@ -168,6 +171,15 @@ class RecordingConfig:
 
     # Asterisk monitor spool directory (asterisk.conf -> [directories] monitored).
     directory: str = "/var/spool/asterisk/monitor"
+    # The asterisk.conf of the PBX.  The recorder reads the monitored
+    # directory from it, so that the files are found even when the directory
+    # of the recorder is not the directory of Asterisk.  Empty = do not look.
+    asterisk_conf: str = "/etc/asterisk/asterisk.conf"
+    # Other directories that are searched for the recording files.
+    extra_directories: tuple = ()
+    # The last resort: the whole spool of Asterisk is searched for a file
+    # that was not found in the directories above.
+    search_spool: bool = True
     # "split"  -> MixMonitor r()/t() files merged into a stereo WAV.
     # "interleave" -> MixMonitor D option (.raw) converted to a stereo WAV.
     mode: str = "split"

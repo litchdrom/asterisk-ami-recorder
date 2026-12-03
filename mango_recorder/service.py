@@ -19,11 +19,12 @@ import asyncio
 import fnmatch
 import json
 import logging
+import os
 import re
 import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -60,6 +61,14 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _duration(start: Optional[datetime], stop: Optional[datetime]) -> Optional[float]:
+    """The length of a leg in seconds."""
+
+    if not start or not stop:
+        return None
+    return (stop - start).total_seconds()
+
+
 def _header(message, key: str, default: str = "") -> str:
     """Read a header from an AMI message, tolerating lists and missing keys."""
 
@@ -82,6 +91,48 @@ def _clean(value: str) -> str:
 
     value = (value or "").strip()
     return "" if value == "<unknown>" else value
+
+
+def asterisk_monitored_dir(path: str) -> str:
+    """The monitored directory of the PBX, read from its asterisk.conf.
+
+    Asterisk writes the files of MixMonitor into the directory that is
+    configured as ``monitored``::
+
+        [directories]
+        monitored => /var/spool/asterisk/monitor
+
+    The recorder has to know it: otherwise it looks for the files in the
+    wrong place and the call is never uploaded.
+    """
+
+    if not path:
+        return ""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            lines = handle.readlines()
+    except OSError:
+        return ""
+
+    section = ""
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith((";", "#")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip().lower()
+            continue
+        if section != "directories":
+            continue
+        if "=>" in line:
+            key, value = line.split("=>", 1)
+        elif "=" in line:
+            key, value = line.split("=", 1)
+        else:
+            continue
+        if key.strip().lower() == "monitored":
+            return value.strip().strip('"').strip("'")
+    return ""
 
 
 def _header_any(message, *keys: str) -> str:
@@ -176,6 +227,7 @@ class CallLeg:
     started_at: Optional[datetime] = None
     stopped_at: Optional[datetime] = None
     files: Dict[str, str] = field(default_factory=dict)
+    file_paths: Dict[str, Path] = field(default_factory=dict)
     wav_path: Optional[str] = None
     recording: bool = False
 
@@ -206,7 +258,12 @@ class CallSession:
     stopped_at: Optional[datetime] = None
     hangup_cause: str = ""
     recording: bool = False
+    # The MixMonitor action is on its way to Asterisk.
+    starting: bool = False
     files: Dict[str, str] = field(default_factory=dict)
+    # Where the files really are (they do not always land in the configured
+    # directory).
+    file_paths: Dict[str, Path] = field(default_factory=dict)
     wav_path: Optional[str] = None
     errors: List[str] = field(default_factory=list)
     # An internal call: it is detected, but it is not uploaded.
@@ -247,6 +304,8 @@ class RecorderService:
         # bridge id -> the channels that are in it (the newer Asterisk names
         # the bridge and lets the channels join one by one)
         self.bridges: Dict[str, Set[str]] = {}
+        # The directory Asterisk writes the recordings into.
+        self.monitored_dir: str = ""
         self._tasks: set = set()
 
     # ------------------------------------------------------------- lifecycle
@@ -284,6 +343,8 @@ class RecorderService:
                 )
         except Exception as exc:
             self.log.error("cannot load the detection table: %s", exc)
+
+        self._check_directories()
 
         if self.cfg.calls.enabled:
             if await asyncio.to_thread(self.store.check):
@@ -361,15 +422,20 @@ class RecorderService:
             if event == "Newchannel":
                 self._on_new_channel(message)
             elif event == "Newstate":
-                self._on_new_state(message)
+                await self._on_new_state(message)
             elif event in ("Dial", "DialBegin", "DialState", "DialEnd"):
-                self._on_dial(message, event)
+                await self._on_dial(message, event)
             elif event in ("Bridge", "Link", "Unlink"):
-                self._on_bridge(event, message)
+                await self._on_bridge(event, message)
             elif event in ("BridgeCreate", "BridgeEnter", "BridgeLeave", "BridgeDestroy"):
-                self._on_bridge_modern(event, message)
+                await self._on_bridge_modern(event, message)
+            elif event in ("HangupRequest", "SoftHangupRequest"):
+                # The channel is still alive here: this is the last moment
+                # to stop the recorder, so that Asterisk writes the header
+                # of the WAV files.
+                await self._on_hangup_request(message)
             elif event == "Hangup":
-                self._on_hangup(message)
+                await self._on_hangup(message)
         except Exception:
             self.log.exception("unhandled error while processing AMI event %s", event)
 
@@ -439,7 +505,7 @@ class RecorderService:
         if self.cfg.recording.start_on == "created":
             self._spawn(self._start_recording(session))
 
-    def _on_new_state(self, message) -> None:
+    async def _on_new_state(self, message) -> None:
         channel = _header(message, "Channel")
         self._remember_channel(channel, message)
         session = self.sessions.get(channel)
@@ -448,9 +514,11 @@ class RecorderService:
         state = _header(message, "ChannelState")
         desc = _header(message, "ChannelStateDesc").lower()
         if state == "4" or desc == "up":
-            self._spawn(self._start_recording(session))
+            # The recorder is attached right away: a call that ends in the
+            # same moment must not be lost.
+            await self._start_recording(session)
 
-    def _on_dial(self, message, event: str = "Dial") -> None:
+    async def _on_dial(self, message, event: str = "Dial") -> None:
         """A dial edge of the PBX.
 
         Older Asterisk versions send one ``Dial`` event with a ``SubEvent``
@@ -500,9 +568,9 @@ class RecorderService:
                     session.to_number or "?",
                 )
             if sub_event.lower() == "answer":
-                self._spawn(self._start_recording(session))
+                await self._start_recording(session)
 
-    def _on_bridge(self, event: str, message) -> None:
+    async def _on_bridge(self, event: str, message) -> None:
         channel1 = _header(message, "Channel1")
         channel2 = _header(message, "Channel2")
         if not channel1 or not channel2:
@@ -529,9 +597,9 @@ class RecorderService:
                 if bridge_id
                 else f"peer:{second}:{second_uid}"
             )
-            self._spawn(self._bridge_leg(session, second, key, state))
+            await self._bridge_leg(session, second, key, state)
 
-    def _on_bridge_modern(self, event: str, message) -> None:
+    async def _on_bridge_modern(self, event: str, message) -> None:
         """The bridge events of the newer Asterisk versions.
 
         ``BridgeCreate`` names the bridge (a UUID), ``BridgeEnter`` and
@@ -567,7 +635,7 @@ class RecorderService:
             peer = next((item for item in channels if item != channel), "")
             if peer and not session.peer:
                 session.peer = peer
-            self._spawn(self._bridge_leg(session, peer, key, "link"))
+            await self._bridge_leg(session, peer, key, "link")
             return
 
         if event == "BridgeLeave":
@@ -575,7 +643,7 @@ class RecorderService:
             session = self.sessions.get(channel)
             if session is None:
                 return
-            self._spawn(self._bridge_leg(session, "", key, "unlink"))
+            await self._bridge_leg(session, "", key, "unlink")
 
     async def _bridge_leg(
         self, session: CallSession, peer: str, key: str, state: str
@@ -584,6 +652,10 @@ class RecorderService:
 
         A transfer breaks the bridge and forms a new one - that is a new
         leg, a new recording and a new record.
+
+        The recorder is stopped here, while the channel still exists: the
+        AMI action is sent right away, not in a task, because Asterisk
+        destroys the channel a few milliseconds after the bridge is left.
         """
 
         if state == "link":
@@ -601,7 +673,15 @@ class RecorderService:
                 )
                 await self._stop_recording(session)
                 session.stopped_at = session.stopped_at or _utcnow()
-                await self._finalize_leg(session)
+                leg = self._snapshot_leg(session)
+                self._spawn(self._finalize_leg(session, leg))
+                # the next leg starts with a clean slate
+                session.leg = leg.index + 1
+                session.files = {}
+                session.file_paths = {}
+                session.started_at = None
+                session.stopped_at = None
+                session.recording = False
             session.bridge_key = key
             await self._start_recording(session)
             return
@@ -613,9 +693,39 @@ class RecorderService:
             if not self.cfg.recording.split_on_transfer:
                 return
             session.stopped_at = session.stopped_at or _utcnow()
+            # The channel is still alive here: stopping the recorder now
+            # flushes the files.
             await self._stop_recording(session)
-            await self._finalize_leg(session)
+            leg = self._snapshot_leg(session)
+            self._spawn(self._finalize_leg(session, leg))
             session.bridge_key = ""
+
+    def _snapshot_leg(self, session: CallSession) -> CallLeg:
+        """A copy of the state of the current leg.
+
+        The upload takes seconds, the call goes on.  The leg is therefore
+        copied before it is handed over to the upload, so that a transfer
+        that happens in the meantime does not mix the two legs.
+        """
+
+        return CallLeg(
+            index=session.leg,
+            bridge_key=session.bridge_key,
+            peer=session.peer,
+            started_at=session.started_at,
+            stopped_at=session.stopped_at,
+            files=dict(session.files),
+            wav_path=session.wav_path,
+            recording=session.recording,
+        )
+
+    async def _send_action(self, action: Dict[str, str]):
+        """Send an AMI action and wait for the answer of Asterisk."""
+
+        if self.manager is None:
+            raise RuntimeError("no AMI connection")
+        timeout = max(1.0, float(self.cfg.ami.action_timeout))
+        return await asyncio.wait_for(self.manager.send_action(action), timeout=timeout)
 
     async def _stop_recording(self, session: CallSession) -> None:
         """Stop the MixMonitor of the current leg - it flushes the file."""
@@ -634,21 +744,77 @@ class RecorderService:
             }
             if session.uniqueid:
                 action["MixMonitorID"] = session.uniqueid
-            response = await self.manager.send_action(action)
+            response = await self._send_action(action)
             if getattr(response, "success", False):
                 self.log.info("recording stopped on %s", session.channel)
             else:
-                self.log.warning(
-                    "StopMixMonitor rejected on %s: %s",
-                    session.channel,
-                    _header(response, "Message") or response,
-                )
+                message = _header(response, "Message") or str(response)
+                if "no such channel" in message.lower():
+                    # The channel is already gone.  Asterisk closes the
+                    # recorder with the channel and writes the files.
+                    self.log.info(
+                        "the channel %s was already destroyed, Asterisk flushes "
+                        "the recording itself",
+                        session.channel,
+                    )
+                else:
+                    self.log.warning(
+                        "StopMixMonitor rejected on %s: %s",
+                        session.channel,
+                        message,
+                    )
+        except asyncio.TimeoutError:
+            self.log.error(
+                "StopMixMonitor timed out on %s after %ds",
+                session.channel,
+                self.cfg.ami.action_timeout,
+            )
         except Exception as exc:
             self.log.error(
                 "StopMixMonitor failed on %s: %s", session.channel, exc
             )
 
-    def _on_hangup(self, message) -> None:
+    async def _on_hangup_request(self, message) -> None:
+        """The channel is about to hang up: stop the recorder now.
+
+        ``HangupRequest`` and ``SoftHangupRequest`` are sent before the
+        channel is destroyed.  That is the only moment in which the
+        recorder can still be stopped by hand, and the only moment in
+        which Asterisk writes the header of the WAV files.
+
+        The same events are sent for the **far end** of the call.  That is
+        even earlier: when the peer hangs up, our channel is torn down in
+        the same moment, and the recorder is stopped while the channel is
+        still alive.
+        """
+
+        channel = _header(message, "Channel")
+        session = self.sessions.get(channel)
+        if session is not None:
+            if not session.recording:
+                return
+            self.log.info(
+                "the channel %s hangs up, stopping the recorder", channel
+            )
+            await self._stop_recording(session)
+            return
+
+        linkedid = _header(message, "Linkedid")
+        for candidate in self.sessions.values():
+            if not candidate.recording:
+                continue
+            if candidate.peer != channel and not (
+                linkedid and candidate.linkedid and candidate.linkedid == linkedid
+            ):
+                continue
+            self.log.info(
+                "the far end %s hangs up, stopping the recorder of %s",
+                channel,
+                candidate.channel,
+            )
+            await self._stop_recording(candidate)
+
+    async def _on_hangup(self, message) -> None:
         channel = _header(message, "Channel")
         session = self.sessions.pop(channel, None)
         if session is None:
@@ -658,27 +824,81 @@ class RecorderService:
         self.log.info(
             "call on %s ended (cause %s)", channel, session.hangup_cause or "?"
         )
+        # The channel is usually already destroyed here, but the recorder
+        # is stopped anyway: on some Asterisk versions the channel still
+        # exists when the Hangup event is sent.
+        await self._stop_recording(session)
         self._spawn(self._finalize(session))
 
     # -------------------------------------------------------------- recording
 
-    def _base_name(self, session: CallSession) -> str:
+    def _check_directories(self) -> None:
+        """Tell where the recordings are written and where they are looked for.
+
+        The recorder and Asterisk do not always use the same directory: the
+        files are then not found and the call is never uploaded.  The
+        monitored directory of Asterisk is therefore read from its own
+        asterisk.conf.
+        """
+
+        self.monitored_dir = asterisk_monitored_dir(self.cfg.recording.asterisk_conf)
+        self.log.info(
+            "recording directory: %s", self.cfg.recording.directory
+        )
+        if self.monitored_dir:
+            if self.monitored_dir != self.cfg.recording.directory:
+                self.log.info(
+                    "asterisk monitored directory: %s (the files are looked "
+                    "for in both directories)",
+                    self.monitored_dir,
+                )
+            else:
+                self.log.info(
+                    "asterisk monitored directory: %s", self.monitored_dir
+                )
+        else:
+            self.log.warning(
+                "the monitored directory of Asterisk is unknown: %s could not be "
+                "read - the recordings are only looked for in %s and in the "
+                "directories of recording.extra_directories",
+                self.cfg.recording.asterisk_conf,
+                self.cfg.recording.directory,
+            )
+
+        for directory in self._recording_dirs():
+            if not directory.exists():
+                self.log.warning(
+                    "the directory %s does not exist", directory
+                )
+            elif not os.access(directory, os.W_OK):
+                self.log.warning(
+                    "the directory %s cannot be written by this user", directory
+                )
+
+    def _base_name(self, session: CallSession, leg_index: Optional[int] = None) -> str:
         unique = _SAFE_NAME.sub("", session.uniqueid or "")
         if not unique:
             unique = uuid.uuid4().hex[:12]
         unique = unique[-12:]
         prefix = _SAFE_NAME.sub("", self.cfg.recording.filename_prefix) or "mango"
         base = f"{prefix}_{session.row.crmid}_{unique}"
-        if session.leg > 1:
+        index = session.leg if leg_index is None else leg_index
+        if index > 1:
             # the second leg of a transferred call needs its own name
-            base = f"{base}_{session.leg}"
+            base = f"{base}_{index}"
         return base[:56]
 
     async def _start_recording(self, session: CallSession) -> None:
         """Attach a MixMonitor recorder to the running channel."""
 
-        if session.recording or session.stopped_at or self.manager is None:
+        if (
+            session.recording
+            or session.starting
+            or session.stopped_at
+            or self.manager is None
+        ):
             return
+        session.starting = True
 
         base = self._base_name(session)
         options: List[str] = []
@@ -705,12 +925,23 @@ class RecorderService:
         action["Options"] = ",".join(options)
 
         try:
-            response = await self.manager.send_action(action)
+            response = await self._send_action(action)
+        except asyncio.TimeoutError:
+            session.starting = False
+            self.log.error(
+                "MixMonitor timed out for %s after %ds",
+                session.channel,
+                self.cfg.ami.action_timeout,
+            )
+            session.errors.append("mixmonitor timeout")
+            return
         except Exception as exc:
+            session.starting = False
             self.log.error("MixMonitor action failed for %s: %s", session.channel, exc)
             session.errors.append(f"mixmonitor exception: {exc}")
             return
 
+        session.starting = False
         if getattr(response, "success", False):
             session.recording = True
             session.started_at = _utcnow()
@@ -730,20 +961,23 @@ class RecorderService:
         """The channel is gone: stop the recorder and finish the leg."""
 
         await self._stop_recording(session)
-        if not session.files and session.legs:
+        leg = self._snapshot_leg(session)
+        if not leg.files and session.legs:
             # every leg is already closed - there is nothing left to do
             return
-        await self._finalize_leg(session)
+        await self._finalize_leg(session, leg)
 
-    async def _finalize_leg(self, session: CallSession) -> None:
+    async def _finalize_leg(
+        self, session: CallSession, leg: Optional[CallLeg] = None
+    ) -> None:
         """Finish the current leg: merge, upload, store and delete."""
 
-        leg = session.leg
-        if leg in session.finalized_legs:
+        leg = leg or self._snapshot_leg(session)
+        if leg.index in session.finalized_legs:
             # The bridge ended and the channel hung up in the same moment -
             # the leg is already on its way to MANGO.
             return
-        session.finalized_legs.add(leg)
+        session.finalized_legs.add(leg.index)
 
         wav_path: Optional[Path] = None
         result: Optional[UploadResult] = None
@@ -752,13 +986,15 @@ class RecorderService:
         try:
             # The direction is resolved first: an internal call is detected,
             # but it is never uploaded.
-            self._resolve_direction(session)
+            direction, source = self._resolve_direction(session)
+            session.direction = direction
+            session.direction_source = source
             if session.skip:
                 self.log.info(
                     "%s is skipped: %s", session.channel, session.skip_reason
                 )
                 session.errors.append(session.skip_reason)
-                meta = self._build_meta(session)
+                meta = self._build_meta(session, leg)
                 await asyncio.to_thread(
                     self.store.create,
                     session,
@@ -766,28 +1002,29 @@ class RecorderService:
                     "",
                     "",
                     STATUS_SKIPPED,
+                    leg,
                 )
                 return
 
-            directory = Path(self.cfg.recording.directory)
-            sources = [directory / name for name in session.files.values()]
-            if not sources:
+            if not leg.files:
                 self.log.warning("no recording was started for %s", session.channel)
                 return
-            if not await self._wait_for_files(sources):
+            sources = await self._wait_for_files(session, leg)
+            if not sources:
                 self.log.warning(
                     "recording of %s is not ready after %ds",
                     session.channel,
                     self.cfg.recording.wait_for_file_seconds,
                 )
+                self._log_missing_files(session, leg)
                 session.errors.append("recording files not ready")
                 return
 
-            wav_path = self._build_stereo(session)
+            wav_path = self._build_stereo(session, leg)
             if wav_path is None:
                 return
 
-            meta = self._build_meta(session)
+            meta = self._build_meta(session, leg)
             # The exact JSON body is signed and sent, and stored unchanged, so
             # that a retry sends byte for byte the same request.
             json_body = self.mango.serialize(meta.to_payload(self.cfg.mango.id_field))
@@ -795,7 +1032,7 @@ class RecorderService:
             # The call is stored before the upload: a crash in between leaves a
             # pending row instead of a lost recording.
             call_id = await asyncio.to_thread(
-                self.store.create, session, meta, json_body, wav_path.name
+                self.store.create, session, meta, json_body, wav_path.name, leg=leg
             )
 
             result = await asyncio.to_thread(
@@ -828,60 +1065,175 @@ class RecorderService:
             if call_id:
                 await asyncio.to_thread(self.store.finish, call_id, result, str(exc))
         finally:
-            self._cleanup(session, wav_path, keep_wav=keep_wav)
-            self._audit(session, result, call_id)
-            self._close_leg(session)
+            self._cleanup(session, leg, wav_path, keep_wav=keep_wav)
+            self._audit(session, leg, result, call_id)
+            self._close_leg(session, leg)
 
-    def _close_leg(self, session: CallSession) -> None:
+    def _close_leg(self, session: CallSession, leg: CallLeg) -> None:
         """The leg is done: remember it and get ready for the next one."""
 
-        session.legs.append(
-            CallLeg(
-                index=session.leg,
-                bridge_key=session.bridge_key,
-                peer=session.peer,
-                started_at=session.started_at,
-                stopped_at=session.stopped_at,
-                files=dict(session.files),
-                wav_path=session.wav_path,
-            )
-        )
-        session.leg += 1
-        session.bridge_key = ""
-        session.files = {}
-        session.wav_path = None
-        session.started_at = None
-        session.stopped_at = None
-        session.recording = False
+        session.legs.append(leg)
+        if session.leg <= leg.index:
+            # the session still stands on this leg: it is reset for the
+            # next one.  A leg that was already closed by a transfer does
+            # not touch the state of the new leg.
+            session.leg = leg.index + 1
+            session.bridge_key = ""
+            session.files = {}
+            session.file_paths = {}
+            session.wav_path = None
+            session.started_at = None
+            session.stopped_at = None
+            session.recording = False
+            session.starting = False
 
-    async def _wait_for_files(self, paths: List[Path]) -> bool:
+    # ------------------------------------------------------- the recordings
+
+    def _recording_dirs(self) -> List[Path]:
+        """Every directory that may hold the files of Asterisk."""
+
+        dirs: List[Path] = []
+        candidates = [
+            self.cfg.recording.directory,
+            *(self.cfg.recording.extra_directories or ()),
+            self.monitored_dir,
+        ]
+        for path in candidates:
+            if not path:
+                continue
+            directory = Path(path)
+            if directory not in dirs:
+                dirs.append(directory)
+        # Asterisk puts the recordings of a day into the subdirectories of
+        # the monitored directory.
+        for directory in list(dirs):
+            for sub in self._date_subdirs(directory):
+                if sub not in dirs:
+                    dirs.append(sub)
+        return dirs
+
+    @staticmethod
+    def _date_subdirs(directory: Path) -> List[Path]:
+        now = datetime.now()
+        result = []
+        for offset in (0, 1):
+            day = now - timedelta(days=offset)
+            result.append(
+                directory / f"{day.year:04d}" / f"{day.month:02d}" / f"{day.day:02d}"
+            )
+        return result
+
+    def _find_file(self, name: str) -> Optional[Path]:
+        """Where the file of Asterisk really is."""
+
+        if not name:
+            return None
+        for directory in self._recording_dirs():
+            candidate = directory / name
+            if candidate.is_file():
+                return candidate
+            # Asterisk may add an extension: name.wav -> name.wav.wav
+            try:
+                matches = sorted(directory.glob(name + "*"))
+            except OSError:
+                matches = []
+            for match in matches:
+                if match.is_file():
+                    return match
+        if self.cfg.recording.search_spool:
+            return self._search_spool(name)
+        return None
+
+    def _search_spool(self, name: str) -> Optional[Path]:
+        """The last resort: the whole spool of Asterisk is searched."""
+
+        root = Path("/var/spool/asterisk")
+        if not root.is_dir():
+            return None
+        visited = 0
+        for dirpath, _dirnames, filenames in os.walk(root):
+            visited += 1
+            if visited > 2000:
+                self.log.warning("the spool of Asterisk is too big to search")
+                return None
+            for filename in filenames:
+                if filename.startswith(name):
+                    return Path(dirpath) / filename
+        return None
+
+    def _resolve_files(self, files: Dict[str, str]) -> Dict[str, Path]:
+        """Find every recording file, wherever Asterisk has put it."""
+
+        found: Dict[str, Path] = {}
+        for key, name in files.items():
+            path = self._find_file(name)
+            if path is not None:
+                found[key] = path
+        return found
+
+    def _log_missing_files(self, session: CallSession, leg: CallLeg) -> None:
+        """Tell where the files were looked for - and what is there."""
+
+        expected = ", ".join(leg.files.values()) or "-"
+        self.log.warning(
+            "the recording files of %s are not there: %s",
+            session.channel,
+            expected,
+        )
+        for directory in self._recording_dirs():
+            try:
+                names = sorted(item.name for item in directory.iterdir())
+            except OSError as exc:
+                self.log.warning("  %s: cannot be read (%s)", directory, exc)
+                continue
+            self.log.warning(
+                "  %s: %d file(s)%s",
+                directory,
+                len(names),
+                (": " + ", ".join(names[:10])) if names else "",
+            )
+
+    async def _wait_for_files(
+        self, session: CallSession, leg: CallLeg
+    ) -> List[Path]:
         """Wait until every recording file exists and stopped growing."""
 
         deadline = time.monotonic() + self.cfg.recording.wait_for_file_seconds
-        previous: Dict[str, Optional[int]] = {str(path): None for path in paths}
+        expected = len(leg.files)
+        previous: Dict[str, Optional[int]] = {}
         while time.monotonic() < deadline:
+            leg.file_paths = await asyncio.to_thread(
+                self._resolve_files, leg.files
+            )
             sizes: Dict[str, Optional[int]] = {}
-            for path in paths:
-                sizes[str(path)] = path.stat().st_size if path.exists() else None
-            if all(size is not None for size in sizes.values()):
-                if all(sizes[str(path)] == previous[str(path)] for path in paths):
-                    return True
+            for key, path in leg.file_paths.items():
+                try:
+                    sizes[key] = path.stat().st_size
+                except OSError:
+                    sizes[key] = None
+            if len(leg.file_paths) == expected and all(
+                value is not None for value in sizes.values()
+            ):
+                if previous and all(
+                    sizes[key] == previous.get(key) for key in sizes
+                ):
+                    return list(leg.file_paths.values())
             previous = sizes
             await asyncio.sleep(0.5)
-        return False
+        return []
 
-    def _build_stereo(self, session: CallSession) -> Optional[Path]:
+    def _build_stereo(self, session: CallSession, leg: CallLeg) -> Optional[Path]:
         """Convert the MixMonitor output into a stereo WAV."""
 
         directory = Path(self.cfg.recording.directory)
-        base = self._base_name(session)
+        base = self._base_name(session, leg.index)
         out_path = directory / f"{base}.wav"
         rx_first = self.cfg.recording.stereo_order != "tx_rx"
 
         try:
             if self.cfg.recording.mode == "interleave":
                 info = audio.raw_to_wav(
-                    directory / session.files["raw"],
+                    leg.file_paths["raw"],
                     out_path,
                     sample_rate=self.cfg.recording.raw_sample_rate,
                     channels=2,
@@ -889,14 +1241,20 @@ class RecorderService:
                 )
             else:
                 info = audio.merge_stereo(
-                    directory / session.files["rx"],
-                    directory / session.files["tx"],
+                    leg.file_paths["rx"],
+                    leg.file_paths["tx"],
                     out_path,
                     rx_first=rx_first,
                 )
         except audio.AudioError as exc:
             self.log.error("cannot build the stereo WAV for %s: %s", session.channel, exc)
             session.errors.append(str(exc))
+            return None
+        except KeyError as exc:
+            self.log.error(
+                "the recording of %s is incomplete: %s", session.channel, exc
+            )
+            session.errors.append(f"missing recording file: {exc}")
             return None
 
         if info.duration < self.cfg.recording.min_duration_seconds:
@@ -917,7 +1275,7 @@ class RecorderService:
             session.errors.append("recording too large")
             return None
 
-        session.wav_path = str(out_path)
+        leg.wav_path = str(out_path)
         self.log.info(
             "stereo wav ready: %s (%d frames, %.2fs, %d Hz)",
             out_path.name,
@@ -1170,7 +1528,9 @@ class RecorderService:
         # auto: track 1 = received, track 2 = transmitted
         return 1 if self.cfg.mango.employee_side == "rx" else -1
 
-    def _build_meta(self, session: CallSession) -> CallMeta:
+    def _build_meta(
+        self, session: CallSession, leg: Optional[CallLeg] = None
+    ) -> CallMeta:
         if session.direction and session.direction_source:
             direction, source = session.direction, session.direction_source
         else:
@@ -1194,13 +1554,14 @@ class RecorderService:
             )
 
         from_number, to_number = self._resolve_numbers(session)
+        started_at = session.started_at if leg is None else leg.started_at
         return CallMeta(
             crmid=session.row.crmid,
             member_id=getattr(session.row, "member_id", None),
             direction=direction,
             from_number=from_number,
             to_number=to_number,
-            created_utc=session.started_at or session.created_at,
+            created_utc=started_at or session.created_at,
             member_channel=self._member_channel(),
             diarization=self.cfg.mango.diarization,
         )
@@ -1208,6 +1569,7 @@ class RecorderService:
     def _cleanup(
         self,
         session: CallSession,
+        leg: CallLeg,
         wav_path: Optional[Path],
         keep_wav: bool = False,
     ) -> None:
@@ -1217,8 +1579,12 @@ class RecorderService:
             self.log.info("debug mode: keeping the files of %s", session.channel)
             return
 
-        directory = Path(self.cfg.recording.directory)
-        targets = [directory / name for name in session.files.values()]
+        targets = list(leg.file_paths.values())
+        if not targets:
+            # the files were never looked up (the call was skipped): they
+            # are removed where the recorder expects them
+            directory = Path(self.cfg.recording.directory)
+            targets = [directory / name for name in leg.files.values()]
         if wav_path is not None and not keep_wav:
             targets.append(wav_path)
         for target in targets:
@@ -1233,6 +1599,7 @@ class RecorderService:
     def _audit(
         self,
         session: CallSession,
+        leg: CallLeg,
         result: Optional[UploadResult],
         call_id: Optional[int] = None,
     ) -> None:
@@ -1243,7 +1610,7 @@ class RecorderService:
             "peer": session.peer,
             "uniqueid": session.uniqueid,
             "linkedid": session.linkedid,
-            "leg": session.leg,
+            "leg": leg.index,
             "crmid": session.row.crmid,
             "member_id": getattr(session.row, "member_id", None),
             "direction": session.direction,
@@ -1254,16 +1621,16 @@ class RecorderService:
             "skip_reason": session.skip_reason,
             "from": session.from_number or session.caller_id,
             "to": session.to_number or session.connected_line,
-            "start_utc": session.started_at.isoformat() if session.started_at else None,
-            "stop_utc": session.stopped_at.isoformat() if session.stopped_at else None,
-            "duration_s": session.duration,
+            "start_utc": leg.started_at.isoformat() if leg.started_at else None,
+            "stop_utc": leg.stopped_at.isoformat() if leg.stopped_at else None,
+            "duration_s": _duration(leg.started_at, leg.stopped_at),
             "stereo": {
                 "order": self.cfg.recording.stereo_order,
                 "employee_side": self.cfg.mango.employee_side,
                 "member_channel": self._member_channel(),
             },
-            "files": dict(session.files),
-            "wav": session.wav_path,
+            "files": dict(leg.files),
+            "wav": leg.wav_path,
             "upload": {
                 "ok": result.ok if result else False,
                 "result": result.result_code if result else None,

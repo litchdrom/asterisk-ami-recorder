@@ -21,6 +21,8 @@ ami:
   events: "on"                                     # "on" = subscribe to all events
   ping_interval: 10
   reconnect_timeout: 5
+  # How long the recorder waits for the answer of Asterisk to an AMI action.
+  action_timeout: 5
 
 mysql:
   host: "127.0.0.1"
@@ -90,6 +92,15 @@ detection:
 
 recording:
   directory: "/var/spool/asterisk/monitor"         # asterisk.conf [directories] monitored
+  # The asterisk.conf of the PBX.  The monitored directory is read from it, so
+  # that the files are found even when the directory above is not the one of
+  # Asterisk.  Leave it empty to switch the lookup off.
+  asterisk_conf: "/etc/asterisk/asterisk.conf"
+  # Other directories that are searched for the recording files.
+  extra_directories: []
+  # The last resort: the whole spool of Asterisk is searched for a file that
+  # was not found in the directories above.
+  search_spool: true
   mode: "split"                                    # split (r/t -> stereo wav) | interleave (D -> raw)
   raw_sample_rate: 8000                            # only used by mode: interleave
   start_on: "answered"                             # answered | created
