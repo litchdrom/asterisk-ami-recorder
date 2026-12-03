@@ -1975,6 +1975,22 @@ def test_ami_command_list() -> None:
     problem = mixmonitor_problem(denied)
     assert "Permission denied" in problem, problem
     assert "not allowed" in problem, problem
+
+    # the old format: one header per command
+    old_style = Message(
+        {
+            "Response": "Success",
+            "ActionID": "action/1/2",
+            "ListCommands": "List available manager commands.  (Priv: <none>)",
+            "MixMonitor": "MixMonitor a channel.  (Priv: system,all)",
+            "Originate": "Originate a call.  (Priv: originate,all)",
+        }
+    )
+    names = ami_command_names(old_style)
+    assert "mixmonitor" in names, names
+    assert "response" not in names, names
+    assert "actionid" not in names, names
+    assert mixmonitor_problem(old_style) == ""
     print("ok  the AMI command list is parsed")
 
 

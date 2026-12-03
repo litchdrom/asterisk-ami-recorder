@@ -44,6 +44,17 @@ from .mango_api import CallMeta, MangoClient, UploadResult
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9_-]")
 _MAX_SESSION_SECONDS = 4 * 3600
 
+# The headers of an AMI answer that are no commands.
+_AMI_META_HEADERS = {
+    "response",
+    "actionid",
+    "message",
+    "timestamp",
+    "privilege",
+    "event",
+    "content",
+}
+
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
@@ -83,10 +94,15 @@ def _header_any(message, *keys: str) -> str:
 def ami_command_names(response) -> Set[str]:
     """The names of the AMI actions this Asterisk knows.
 
-    Asterisk answers ListCommands with **one comma separated header**
-    (``CommandList: ListCommands,Originate,...``) and Panoramisk keeps the
-    value as it is, so the header has to be split - otherwise "MixMonitor"
-    is never found in the list.
+    Asterisk answers ListCommands in two different ways:
+
+    * newer versions send one comma separated header
+      (``CommandList: ListCommands,Originate,...``)
+    * older versions send **one header per command**
+      (``MixMonitor='MixMonitor a channel. (Priv: system,all)'``)
+
+    Panoramisk keeps the header values as they are, so the first case has
+    to be split and the second case is read from the names of the headers.
     """
 
     raw = response.get("CommandList") or ""
@@ -96,7 +112,16 @@ def ami_command_names(response) -> Set[str]:
             parts.extend(str(entry).split(","))
     else:
         parts = str(raw).split(",")
-    return {part.strip().lower() for part in parts if part.strip()}
+    names = {part.strip().lower() for part in parts if part.strip()}
+    if names:
+        return names
+
+    # the old format: every command is a header of its own
+    for key in response.keys():
+        name = str(key).strip().lower()
+        if name and name not in _AMI_META_HEADERS:
+            names.add(name)
+    return names
 
 
 def mixmonitor_problem(response) -> str:
@@ -234,6 +259,15 @@ class RecorderService:
         try:
             count = await asyncio.to_thread(self.table.reload)
             self.log.info("%d detection row(s) loaded", count)
+            # the rows are printed: the channel of the table has to be the
+            # name that Asterisk gives the channel, not the device id
+            for row in self.table.rows:
+                self.log.info(
+                    "  detection row: channel=%-32s crmid=%-12s extension=%s",
+                    row.channel,
+                    row.crmid,
+                    row.extension or "-",
+                )
         except Exception as exc:
             self.log.error("cannot load the detection table: %s", exc)
 
@@ -347,7 +381,12 @@ class RecorderService:
         self._update_local_peers()
 
         row = self.table.match(channel)
-        if row is None or channel in self.sessions:
+        if row is None:
+            self.log.debug(
+                "channel %s matches no row of the detection table", channel
+            )
+            return
+        if channel in self.sessions:
             return
 
         info = self.channel_info.get(channel, {})

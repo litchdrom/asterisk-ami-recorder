@@ -271,6 +271,11 @@ class DetectionTable:
             )
 
         self.rows = [row for row in rows if row.enabled]
+        for row in rows:
+            if not row.enabled:
+                self.log.info(
+                    "detection row %s is disabled and is not used", row.channel
+                )
         self._loaded_at = time.time()
         self.log.info(
             "detection table %s loaded: %d row(s) (optional columns: %s)",
