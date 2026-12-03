@@ -179,10 +179,11 @@ chmod 750 /var/spool/asterisk/monitor
 | `detection.peer_number_ranges` | the number range of your extension peers, e.g. `["00401-00999"]` |
 | `detection.peer_outbound_digit_lengths` | the length of the dialled number that means "the call went out" |
 | `detection.peer_internal_digit_lengths` | the length of the dialled number that means "an internal call" |
-| `recording.directory` | Asterisk monitor spool directory |
-| `recording.asterisk_conf` | the `asterisk.conf` of the PBX — the monitored directory is read from it |
+| `recording.directory` | the directory of the recorder — the recordings are written there and looked for there |
+| `recording.use_absolute_paths` | `true` = Asterisk gets the full path of the files, so it writes them into `recording.directory` |
+| `recording.asterisk_conf` | empty = the monitored directory of the PBX is not looked at; set a path to look there too |
 | `recording.extra_directories` | other directories that are searched for the recording files |
-| `recording.search_spool` | the last resort: the whole spool of Asterisk is searched (`true`/`false`) |
+| `recording.search_spool` | `true` = the whole spool of Asterisk is searched as a last resort |
 | `recording.mode` | `split` (r/t files → stereo WAV) or `interleave` (`.raw` with `D` → stereo WAV) |
 | `recording.start_on` | `answered` (default) or `created` |
 | `recording.split_on_transfer` | `true` = every leg of a transferred call is recorded on its own |
@@ -389,33 +390,31 @@ had in the `Dial` event: source → `OUT`, destination → `IN`.
 
 ### Where the recordings are looked for
 
-Asterisk writes the files of `MixMonitor` into its **monitored directory**
-(`asterisk.conf`, `[directories] monitored => …`). The recorder does not have to
-stand in that directory — the files are searched in this order:
-
-1. `recording.directory` (the directory of the recorder)
-2. `recording.extra_directories`
-3. the monitored directory of the PBX, read from `recording.asterisk_conf`
-4. the `YYYY/MM/DD` subdirectories of the three directories above
-5. the subdirectories of the monitored directory (the dialplan writes its own
-   recordings into one, e.g. `MixMonitor(dan)` → `…/monitor/dan/`)
-6. the whole spool of Asterisk (`recording.search_spool`), as the last resort
-
-A file is also found when Asterisk has added an extension to the name
-(`…-rx.wav` → `…-rx.wav.wav`). The directories are written to the log at
-startup:
+The recorder uses **only** the directory of its configuration
+(`recording.directory`). Asterisk gets the **full path** of the files
+(`recording.use_absolute_paths`), so the recordings are written there and
+looked for there — the monitored directory of the PBX is never searched:
 
 ```
-INFO recording directory: /var/spool/asterisk/monitor
-INFO asterisk monitored directory: /var/spool/asterisk/monitor
+Action: MixMonitor
+Channel: SIP/1010-00002074
+Options: r(/var/spool/asterisk/monitor/dan/mango_406797983_632170215240-rx.wav),t(/var/spool/asterisk/monitor/dan/mango_406797983_632170215240-tx.wav),i(MANGO_MIXMONITOR_ID)
 ```
+
+A relative name would land in the monitored directory of Asterisk
+(`…/monitor/`), while the recorder looks in `…/monitor/dan/` — the two would
+never meet. With the full path both are the same directory.
+
+`recording.extra_directories` adds other directories to the search, and
+`recording.asterisk_conf` (empty by default) adds the monitored directory of
+the PBX. Without them nothing else is looked at.
 
 If the files are not there, the log says where they were looked for and what
 each directory holds:
 
 ```
 WARNING the recording files of SIP/1010-00002074 are not there: mango_406797983_632170215240-rx.wav, …
-WARNING   /var/spool/asterisk/monitor: 3 file(s): mango_406797983_632170215240-rx.wav.wav, …
+WARNING   /var/spool/asterisk/monitor/dan: 3 file(s): mango_406797983_632170215240-rx.wav.wav, …
 ```
 
 ### The recorder is stopped before the channel is gone
@@ -439,16 +438,18 @@ the files (`recording.wait_for_file_seconds`).
 ### A channel can carry more than one MixMonitor
 
 A PBX that records its calls in the dialplan runs a **MixMonitor application**
-of its own — `MixMonitor(dan)` writes into `…/monitor/dan/`. That recorder is
-**additional**: the recorder of this service attaches its own MixMonitor to the
-channel and writes its own files next to the others.
+of its own — the main MixMonitor writes into `/var/spool/asterisk/monitor/`.
+That recorder is **additional**: the recorder of this service attaches its own
+MixMonitor to the channel, writes its own files into its own directory
+(`recording.directory`, e.g. `…/monitor/dan/`) and stops **only its own**
+recorder.
 
 Every MixMonitor has its own id in Asterisk, and `StopMixMonitor` stops the one
 that is named. The recorder therefore asks for that id (`i(MANGO_MIXMONITOR_ID)`
 in the options of the action — Asterisk answers it in the `MixMonitorID`
-header) and stops **its own** recorder, never the one of the dialplan. Without
-the id, Asterisk would stop the *first* MixMonitor of the channel, which may be
-the one of the dialplan.
+header) and stops **its own** recorder, never the main one of the dialplan.
+Without the id, Asterisk would stop the *first* MixMonitor of the channel,
+which may be the one of the dialplan.
 
 `recording.request_mixmonitor_id: false` switches the id off, for an Asterisk
 that does not know the `i` option.
@@ -542,6 +543,10 @@ SELECT `id`, `started_at`, `stopped_at`, `duration_s`, `channel`, `linkedid`,
 The table is optional: if it does not exist, the recorder logs a warning once
 and keeps working with the JSONL audit log only (`calls.enabled: false` turns
 it off).
+
+**Every detected leg gets a row** — the row is written *before* the recording
+is looked for. A call whose files cannot be found therefore does not vanish:
+the row stays with the status `failed` and the `error` column says why.
 
 ## 4. Running and checking
 

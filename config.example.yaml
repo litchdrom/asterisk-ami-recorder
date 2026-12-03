@@ -91,16 +91,22 @@ detection:
     - 4
 
 recording:
-  directory: "/var/spool/asterisk/monitor"         # asterisk.conf [directories] monitored
-  # The asterisk.conf of the PBX.  The monitored directory is read from it, so
-  # that the files are found even when the directory above is not the one of
-  # Asterisk.  Leave it empty to switch the lookup off.
-  asterisk_conf: "/etc/asterisk/asterisk.conf"
+  # The directory of the recorder.  Asterisk gets the full path of the
+  # files (recording.use_absolute_paths), so the recordings are written
+  # here and looked for here - and nothing else is searched.
+  directory: "/var/spool/asterisk/monitor/dan"
+  # Give Asterisk the full path of the files.  With a relative name the
+  # files land in the monitored directory of the PBX, which is not always
+  # the directory of the recorder.
+  use_absolute_paths: true
+  # The asterisk.conf of the PBX.  Empty: the recorder does not look for
+  # the monitored directory of Asterisk, it only uses the directory above.
+  asterisk_conf: ""
   # Other directories that are searched for the recording files.
   extra_directories: []
-  # The last resort: the whole spool of Asterisk is searched for a file that
-  # was not found in the directories above.
-  search_spool: true
+  # The last resort: the whole spool of Asterisk is searched for a file
+  # that was not found in the directories above.  Off by default.
+  search_spool: false
   mode: "split"                                    # split (r/t -> stereo wav) | interleave (D -> raw)
   raw_sample_rate: 8000                            # only used by mode: interleave
   start_on: "answered"                             # answered | created

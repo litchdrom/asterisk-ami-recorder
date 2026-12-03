@@ -51,6 +51,14 @@ _MAX_SESSION_SECONDS = 4 * 3600
 # may run a MixMonitor of its own).
 MIXMONITOR_ID_VAR = "MANGO_MIXMONITOR_ID"
 
+# The places where the asterisk.conf of a PBX usually is.
+_ASTERISK_CONF_CANDIDATES = (
+    "/etc/asterisk/asterisk.conf",
+    "/usr/local/etc/asterisk/asterisk.conf",
+    "/opt/asterisk/etc/asterisk.conf",
+    "/etc/asterisk/asterisk.conf.orig",
+)
+
 # The headers of an AMI answer that are no commands.
 _AMI_META_HEADERS = {
     "response",
@@ -853,31 +861,30 @@ class RecorderService:
     def _check_directories(self) -> None:
         """Tell where the recordings are written and where they are looked for.
 
-        The recorder and Asterisk do not always use the same directory: the
-        files are then not found and the call is never uploaded.  The
-        monitored directory of Asterisk is therefore read from its own
-        asterisk.conf.
+        The recorder only uses the directories of its configuration: it
+        writes its files there (with the full path) and looks for them
+        there.  The monitored directory of Asterisk is only read when a
+        path to an asterisk.conf is configured.
         """
 
-        self.monitored_dir = asterisk_monitored_dir(self.cfg.recording.asterisk_conf)
+        self.monitored_dir = self._read_monitored_dir()
         self.log.info(
             "recording directory: %s", self.cfg.recording.directory
         )
+        if self.cfg.recording.use_absolute_paths:
+            self.log.info(
+                "Asterisk writes the recordings into %s (the full path is "
+                "given to the MixMonitor action)",
+                self.cfg.recording.directory,
+            )
         if self.monitored_dir:
-            if self.monitored_dir != self.cfg.recording.directory:
-                self.log.info(
-                    "asterisk monitored directory: %s (the files are looked "
-                    "for in both directories)",
-                    self.monitored_dir,
-                )
-            else:
-                self.log.info(
-                    "asterisk monitored directory: %s", self.monitored_dir
-                )
-        else:
+            self.log.info(
+                "asterisk monitored directory: %s", self.monitored_dir
+            )
+        elif self.cfg.recording.asterisk_conf:
             self.log.warning(
-                "the monitored directory of Asterisk is unknown: %s could not be "
-                "read - the recordings are only looked for in %s and in the "
+                "the monitored directory of Asterisk is unknown: %s could not "
+                "be read - the recordings are only looked for in %s and in the "
                 "directories of recording.extra_directories",
                 self.cfg.recording.asterisk_conf,
                 self.cfg.recording.directory,
@@ -892,6 +899,28 @@ class RecorderService:
                 self.log.warning(
                     "the directory %s cannot be written by this user", directory
                 )
+
+    def _read_monitored_dir(self) -> str:
+        """The monitored directory of the PBX, from its asterisk.conf.
+
+        Only when a path to an asterisk.conf is configured: the recorder
+        does not go looking for one.
+        """
+
+        configured = self.cfg.recording.asterisk_conf
+        if not configured:
+            return ""
+        monitored = asterisk_monitored_dir(configured)
+        if monitored:
+            return monitored
+        for path in _ASTERISK_CONF_CANDIDATES:
+            if path == configured:
+                continue
+            monitored = asterisk_monitored_dir(path)
+            if monitored:
+                self.log.info("the asterisk.conf of the PBX is %s", path)
+                return monitored
+        return ""
 
     def _base_name(self, session: CallSession, leg_index: Optional[int] = None) -> str:
         unique = _SAFE_NAME.sub("", session.uniqueid or "")
@@ -919,6 +948,11 @@ class RecorderService:
         session.starting = True
 
         base = self._base_name(session)
+        directory = Path(self.cfg.recording.directory)
+        # Asterisk writes a relative name into its monitored directory,
+        # which is not always the directory of the recorder.  The full path
+        # makes both the same.
+        absolute = self.cfg.recording.use_absolute_paths
         options: List[str] = []
         action: Dict[str, str] = {
             "Action": "MixMonitor",
@@ -928,15 +962,15 @@ class RecorderService:
         if self.cfg.recording.mode == "interleave":
             raw_name = f"{base}.raw"
             session.files["raw"] = raw_name
-            action["File"] = raw_name
+            action["File"] = str(directory / raw_name) if absolute else raw_name
             options.append("D")
         else:
             rx_name = f"{base}-rx.wav"
             tx_name = f"{base}-tx.wav"
             session.files["rx"] = rx_name
             session.files["tx"] = tx_name
-            options.append(f"r({rx_name})")
-            options.append(f"t({tx_name})")
+            options.append(f"r({directory / rx_name if absolute else rx_name})")
+            options.append(f"t({directory / tx_name if absolute else tx_name})")
 
         if self.cfg.recording.mixmonitor_options:
             options.append(self.cfg.recording.mixmonitor_options)
@@ -1041,7 +1075,34 @@ class RecorderService:
 
             if not leg.files:
                 self.log.warning("no recording was started for %s", session.channel)
+                meta = self._build_meta(session, leg)
+                json_body = self.mango.serialize(
+                    meta.to_payload(self.cfg.mango.id_field)
+                )
+                call_id = await asyncio.to_thread(
+                    self.store.create, session, meta, json_body, "", leg=leg
+                )
+                await asyncio.to_thread(
+                    self.store.finish,
+                    call_id,
+                    None,
+                    "no recording was started",
+                )
                 return
+
+            meta = self._build_meta(session, leg)
+            # The exact JSON body is signed and sent, and stored unchanged, so
+            # that a retry sends byte for byte the same request.
+            json_body = self.mango.serialize(meta.to_payload(self.cfg.mango.id_field))
+
+            # The call is stored before the recording is looked for: a call
+            # that cannot be uploaded has to be visible in the table all the
+            # same.
+            wav_name = f"{self._base_name(session, leg.index)}.wav"
+            call_id = await asyncio.to_thread(
+                self.store.create, session, meta, json_body, wav_name, leg=leg
+            )
+
             sources = await self._wait_for_files(session, leg)
             if not sources:
                 self.log.warning(
@@ -1051,22 +1112,23 @@ class RecorderService:
                 )
                 self._log_missing_files(session, leg)
                 session.errors.append("recording files not ready")
+                await asyncio.to_thread(
+                    self.store.finish,
+                    call_id,
+                    None,
+                    "the recording files were not found",
+                )
                 return
 
             wav_path = self._build_stereo(session, leg)
             if wav_path is None:
+                await asyncio.to_thread(
+                    self.store.finish,
+                    call_id,
+                    None,
+                    "; ".join(session.errors) or "the recording could not be built",
+                )
                 return
-
-            meta = self._build_meta(session, leg)
-            # The exact JSON body is signed and sent, and stored unchanged, so
-            # that a retry sends byte for byte the same request.
-            json_body = self.mango.serialize(meta.to_payload(self.cfg.mango.id_field))
-
-            # The call is stored before the upload: a crash in between leaves a
-            # pending row instead of a lost recording.
-            call_id = await asyncio.to_thread(
-                self.store.create, session, meta, json_body, wav_path.name, leg=leg
-            )
 
             result = await asyncio.to_thread(
                 self.mango.upload, wav_path, None, None, json_body
@@ -1123,38 +1185,27 @@ class RecorderService:
     # ------------------------------------------------------- the recordings
 
     def _recording_dirs(self) -> List[Path]:
-        """Every directory that may hold the files of Asterisk."""
+        """The directories that hold the recordings.
+
+        Only the directories of the configuration are used: the recorder
+        writes its files there (with the full path) and looks for them
+        there.
+        """
 
         dirs: List[Path] = []
         candidates = [
             self.cfg.recording.directory,
             *(self.cfg.recording.extra_directories or ()),
-            self.monitored_dir,
         ]
+        if self.monitored_dir:
+            candidates.append(self.monitored_dir)
         for path in candidates:
             if not path:
                 continue
             directory = Path(path)
             if directory not in dirs:
                 dirs.append(directory)
-        # Asterisk puts the recordings of a day into the subdirectories of
-        # the monitored directory.
-        for directory in list(dirs):
-            for sub in self._date_subdirs(directory):
-                if sub not in dirs:
-                    dirs.append(sub)
         return dirs
-
-    @staticmethod
-    def _date_subdirs(directory: Path) -> List[Path]:
-        now = datetime.now()
-        result = []
-        for offset in (0, 1):
-            day = now - timedelta(days=offset)
-            result.append(
-                directory / f"{day.year:04d}" / f"{day.month:02d}" / f"{day.day:02d}"
-            )
-        return result
 
     @staticmethod
     def _find_in_directory(directory: Path, name: str) -> Optional[Path]:
@@ -1174,47 +1225,19 @@ class RecorderService:
         return None
 
     def _find_file(self, name: str) -> Optional[Path]:
-        """Where the file of Asterisk really is."""
+        """Where the file of Asterisk really is.
+
+        Only the directories of the configuration are looked at.
+        """
 
         if not name:
             return None
-        directories = self._recording_dirs()
-        for directory in directories:
+        for directory in self._recording_dirs():
             path = self._find_in_directory(directory, name)
-            if path is not None:
-                return path
-        # The dialplan may write its own recordings into a subdirectory of
-        # the monitored directory (MixMonitor(dan) creates .../monitor/dan).
-        for directory in directories:
-            path = self._find_in_subdirectories(directory, name)
             if path is not None:
                 return path
         if self.cfg.recording.search_spool:
             return self._search_spool(name)
-        return None
-
-    @staticmethod
-    def _find_in_subdirectories(
-        directory: Path, name: str, depth: int = 2
-    ) -> Optional[Path]:
-        """Look for the file in the subdirectories of a directory."""
-
-        if depth <= 0 or not directory.is_dir():
-            return None
-        try:
-            children = sorted(item for item in directory.iterdir() if item.is_dir())
-        except OSError:
-            return None
-        for child in children:
-            candidate = child / name
-            if candidate.is_file():
-                return candidate
-            for match in sorted(child.glob(name + "*")):
-                if match.is_file():
-                    return match
-            found = RecorderService._find_in_subdirectories(child, name, depth - 1)
-            if found is not None:
-                return found
         return None
 
     def _search_spool(self, name: str) -> Optional[Path]:

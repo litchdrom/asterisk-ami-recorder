@@ -223,7 +223,10 @@ def test_service_flow() -> None:
             assert action["Action"] == "MixMonitor"
             assert action["Channel"] == "PJSIP/7001-00000001"
             assert "r(" in action["Options"] and "t(" in action["Options"]
-            assert action["Options"].startswith("r(mango_11_")
+            # the full path is given to Asterisk: the files land exactly in
+            # the directory of the recorder
+            assert "r(" + str(directory) in action["Options"], action
+            assert "mango_11_" in action["Options"], action
 
             await service.on_event(
                 service.manager,
@@ -2347,39 +2350,24 @@ def test_the_recorder_is_stopped_when_the_far_end_hangs_up() -> None:
     print("ok  the recorder is stopped when the far end hangs up")
 
 
-def test_the_files_are_found_in_the_monitored_directory() -> None:
-    """Asterisk writes the files into its monitored directory.
+def test_the_files_are_written_into_the_recording_directory() -> None:
+    """Asterisk gets the full path of the files.
 
-    The recorder may look into another directory: the files are found
-    anyway, and the call is uploaded.
+    A relative name lands in the monitored directory of the PBX, which is
+    not always the directory of the recorder.  With the full path the
+    recorder writes and looks in the same place.
     """
 
     async def scenario() -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            monitor = root / "monitor"
             recorder = root / "recorder"
-            monitor.mkdir()
             recorder.mkdir()
 
-            conf = root / "asterisk.conf"
-            conf.write_text(
-                "[directories]\n"
-                f"monitored => {monitor}\n"
-                "\n"
-                "[options]\n"
-                "verbose = 3\n",
-                encoding="utf-8",
-            )
-
             cfg = _config(recorder)
-            cfg.recording.asterisk_conf = str(conf)
-            cfg.recording.search_spool = False
             service = RecorderService(cfg, LOG)
             service.manager = FakeManager()
             service.table.rows = [DetectionRow(channel="SIP/1010", crmid=11)]
-            service._check_directories()
-            assert service.monitored_dir == str(monitor), service.monitored_dir
 
             uploads = []
 
@@ -2413,9 +2401,11 @@ def test_the_files_are_found_in_the_monitored_directory() -> None:
                 if part.startswith(("r(", "t("))
             ]
             assert len(names) == 2, names
+            for name in names:
+                # the full path, inside the directory of the recorder
+                assert str(recorder) in name, name
+                assert Path(name).is_absolute(), name
 
-            # Asterisk writes the files into the monitored directory and
-            # adds an extension to the name
             def write_mono(path: Path, values) -> None:
                 with wave.open(str(path), "wb") as handle:
                     handle.setnchannels(1)
@@ -2425,8 +2415,8 @@ def test_the_files_are_found_in_the_monitored_directory() -> None:
                         b"".join(struct.pack("<h", value) for value in values)
                     )
 
-            write_mono(monitor / f"{names[0]}.wav", [1, 2, 3, 4])
-            write_mono(monitor / f"{names[1]}.wav", [10, 20, 30, 40])
+            write_mono(Path(names[0]), [1, 2, 3, 4])
+            write_mono(Path(names[1]), [10, 20, 30, 40])
 
             await event(
                 Event="SoftHangupRequest",
@@ -2445,7 +2435,44 @@ def test_the_files_are_found_in_the_monitored_directory() -> None:
             assert uploads[0].parent == recorder, uploads[0]
 
     asyncio.run(scenario())
-    print("ok  the files are found in the monitored directory")
+    print("ok  the files are written into the recording directory")
+
+
+def test_the_monitored_directory_is_only_read_when_it_is_configured() -> None:
+    """The recorder looks only where it was told to look."""
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        recorder = root / "recorder"
+        recorder.mkdir()
+        monitor = root / "monitor"
+        monitor.mkdir()
+
+        conf = root / "asterisk.conf"
+        conf.write_text(
+            "[directories]\n"
+            f"monitored => {monitor}\n",
+            encoding="utf-8",
+        )
+
+        # without a path to an asterisk.conf the monitored directory is
+        # unknown - and the recorder does not go looking for one
+        cfg = _config(recorder)
+        service = RecorderService(cfg, LOG)
+        service._check_directories()
+        assert service.monitored_dir == "", service.monitored_dir
+        assert service._recording_dirs() == [recorder], service._recording_dirs()
+
+        # with a path it is read
+        cfg = _config(recorder)
+        cfg.recording.asterisk_conf = str(conf)
+        service = RecorderService(cfg, LOG)
+        service._check_directories()
+        assert service.monitored_dir == str(monitor), service.monitored_dir
+        assert recorder in service._recording_dirs()
+        assert monitor in service._recording_dirs()
+
+    print("ok  the monitored directory is only read when it is configured")
 
 
 def test_the_monitored_directory_is_read_from_asterisk_conf() -> None:
@@ -2530,31 +2557,34 @@ def test_the_recorder_is_stopped_by_its_own_id() -> None:
     print("ok  the recorder is stopped by its own id")
 
 
-def test_the_files_are_found_in_a_subdirectory() -> None:
-    """The dialplan writes its recordings into a subdirectory (dan)."""
+def test_a_call_without_files_is_stored_in_the_calls_table() -> None:
+    """The calls table shows every detected call.
+
+    A call whose recording cannot be found must not disappear: the row
+    says what went wrong.
+    """
 
     async def scenario() -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            monitor = root / "monitor"
-            recorder = root / "recorder"
-            (monitor / "dan").mkdir(parents=True)
-            recorder.mkdir()
-
-            cfg = _config(recorder)
-            cfg.recording.search_spool = False
+            cfg = _config(Path(tmp))
             service = RecorderService(cfg, LOG)
             service.manager = FakeManager()
             service.table.rows = [DetectionRow(channel="SIP/1010", crmid=11)]
-            service.monitored_dir = str(monitor)
 
-            uploads = []
+            class FakeStore:
+                def __init__(self):
+                    self.rows = []
+                    self.finished = []
 
-            def fake_upload(path, meta=None, payload=None, json_body=None):
-                uploads.append(Path(path))
-                return UploadResult(ok=True, result_code=1000, request_id=1)
+                def create(self, session, meta, json_body, wav_file, status="pending", leg=None):
+                    self.rows.append((session.channel, wav_file, status))
+                    return 7
 
-            service.mango.upload = fake_upload  # type: ignore[assignment]
+                def finish(self, call_id, result=None, error=""):
+                    self.finished.append((call_id, error))
+
+            store = FakeStore()
+            service.store = store  # type: ignore[assignment]
 
             async def event(**headers):
                 await service.on_event(service.manager, Message(headers))
@@ -2570,26 +2600,9 @@ def test_the_files_are_found_in_a_subdirectory() -> None:
                 Channel="SIP/1010-00000001",
                 ChannelState="4",
             )
+            await asyncio.sleep(0)
 
-            action = service.manager.actions[-1]
-            names = [
-                part.split("(", 1)[1].rstrip(")")
-                for part in action["Options"].split(",")
-                if part.startswith(("r(", "t("))
-            ]
-
-            def write_mono(path: Path, values) -> None:
-                with wave.open(str(path), "wb") as handle:
-                    handle.setnchannels(1)
-                    handle.setsampwidth(2)
-                    handle.setframerate(8000)
-                    handle.writeframes(
-                        b"".join(struct.pack("<h", value) for value in values)
-                    )
-
-            write_mono(monitor / "dan" / names[0], [1, 2, 3, 4])
-            write_mono(monitor / "dan" / names[1], [10, 20, 30, 40])
-
+            # the files never arrive
             await event(
                 Event="Hangup",
                 Channel="SIP/1010-00000001",
@@ -2598,10 +2611,17 @@ def test_the_files_are_found_in_a_subdirectory() -> None:
             if service._tasks:
                 await asyncio.gather(*list(service._tasks), return_exceptions=True)
 
-            assert len(uploads) == 1, uploads
+            assert len(store.rows) == 1, store.rows
+            channel, wav_file, status = store.rows[0]
+            assert channel == "SIP/1010-00000001", store.rows
+            assert status == "pending", store.rows
+            assert wav_file.endswith(".wav"), store.rows
+            # the row says that the files were not found
+            assert store.finished, store.finished
+            assert "not found" in store.finished[0][1], store.finished
 
     asyncio.run(scenario())
-    print("ok  the files are found in a subdirectory")
+    print("ok  a call without files is stored in the calls table")
 
 
 def main() -> int:
@@ -2647,8 +2667,9 @@ def main() -> int:
     test_the_recorder_is_stopped_while_the_channel_lives()
     test_the_recorder_is_stopped_when_the_far_end_hangs_up()
     test_the_recorder_is_stopped_by_its_own_id()
-    test_the_files_are_found_in_the_monitored_directory()
-    test_the_files_are_found_in_a_subdirectory()
+    test_the_files_are_written_into_the_recording_directory()
+    test_the_monitored_directory_is_only_read_when_it_is_configured()
+    test_a_call_without_files_is_stored_in_the_calls_table()
     test_the_monitored_directory_is_read_from_asterisk_conf()
     print("\nall smoke tests passed")
     return 0

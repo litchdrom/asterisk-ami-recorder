@@ -80,20 +80,24 @@ def _check_recording_dirs(cfg: AppConfig, log: logging.Logger) -> int:
 
     from .service import asterisk_monitored_dir
 
-    monitored = asterisk_monitored_dir(cfg.recording.asterisk_conf)
-    directories = [
-        cfg.recording.directory,
-        *(cfg.recording.extra_directories or ()),
-        monitored,
-    ]
+    directories = [cfg.recording.directory, *(cfg.recording.extra_directories or ())]
+    if cfg.recording.asterisk_conf:
+        monitored = asterisk_monitored_dir(cfg.recording.asterisk_conf)
+        if monitored:
+            log.info("asterisk monitored directory: %s", monitored)
+            directories.append(monitored)
+        else:
+            log.warning(
+                "the monitored directory of Asterisk is unknown: %s could not be read",
+                cfg.recording.asterisk_conf,
+            )
 
     log.info("recording directory: %s", cfg.recording.directory)
-    if monitored:
-        log.info("asterisk monitored directory: %s", monitored)
-    else:
-        log.warning(
-            "the monitored directory of Asterisk is unknown: %s could not be read",
-            cfg.recording.asterisk_conf,
+    if cfg.recording.use_absolute_paths:
+        log.info(
+            "Asterisk writes the recordings into %s (the full path is given to "
+            "the MixMonitor action)",
+            cfg.recording.directory,
         )
 
     status = 0

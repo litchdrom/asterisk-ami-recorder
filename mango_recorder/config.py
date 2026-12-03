@@ -171,15 +171,20 @@ class RecordingConfig:
 
     # Asterisk monitor spool directory (asterisk.conf -> [directories] monitored).
     directory: str = "/var/spool/asterisk/monitor"
-    # The asterisk.conf of the PBX.  The recorder reads the monitored
-    # directory from it, so that the files are found even when the directory
-    # of the recorder is not the directory of Asterisk.  Empty = do not look.
-    asterisk_conf: str = "/etc/asterisk/asterisk.conf"
+    # Give Asterisk the full path of the files.  A relative name lands in
+    # the monitored directory of the PBX, which is not always the directory
+    # of the recorder - with the full path both are always the same.
+    use_absolute_paths: bool = True
+    # The asterisk.conf of the PBX.  Empty (the default): the recorder does
+    # not look for the monitored directory of Asterisk, it only uses the
+    # directory of recording.directory.  Set it to a file to look there too.
+    asterisk_conf: str = ""
     # Other directories that are searched for the recording files.
     extra_directories: tuple = ()
     # The last resort: the whole spool of Asterisk is searched for a file
-    # that was not found in the directories above.
-    search_spool: bool = True
+    # that was not found in the directories above.  Off by default - the
+    # recorder only looks where it was told to look.
+    search_spool: bool = False
     # "split"  -> MixMonitor r()/t() files merged into a stereo WAV.
     # "interleave" -> MixMonitor D option (.raw) converted to a stereo WAV.
     mode: str = "split"
