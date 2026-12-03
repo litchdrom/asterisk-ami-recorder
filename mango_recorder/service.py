@@ -217,6 +217,10 @@ class CallSession:
     leg: int = 1
     bridge_key: str = ""
     legs: List[CallLeg] = field(default_factory=list)
+    # The legs that are already uploaded.  The bridge can end and the
+    # channel hang up in the same moment: the leg must not be uploaded
+    # twice.
+    finalized_legs: Set[int] = field(default_factory=set)
 
     @property
     def duration(self) -> Optional[float]:
@@ -620,12 +624,17 @@ class RecorderService:
             return
         session.recording = False
         try:
-            response = await self.manager.send_action(
-                {
-                    "Action": "StopMixMonitor",
-                    "MixMonitorID": session.uniqueid,
-                }
-            )
+            # The Channel is mandatory: without it Asterisk answers
+            # "No channel specified" and the file is never flushed.  The
+            # MixMonitorID is the uniqueid of the channel and names the
+            # monitor on the versions that know it.
+            action = {
+                "Action": "StopMixMonitor",
+                "Channel": session.channel,
+            }
+            if session.uniqueid:
+                action["MixMonitorID"] = session.uniqueid
+            response = await self.manager.send_action(action)
             if getattr(response, "success", False):
                 self.log.info("recording stopped on %s", session.channel)
             else:
@@ -728,6 +737,13 @@ class RecorderService:
 
     async def _finalize_leg(self, session: CallSession) -> None:
         """Finish the current leg: merge, upload, store and delete."""
+
+        leg = session.leg
+        if leg in session.finalized_legs:
+            # The bridge ended and the channel hung up in the same moment -
+            # the leg is already on its way to MANGO.
+            return
+        session.finalized_legs.add(leg)
 
         wav_path: Optional[Path] = None
         result: Optional[UploadResult] = None

@@ -2100,6 +2100,7 @@ def test_modern_ami_events() -> None:
                 Event="BridgeDestroy",
                 BridgeUniqueid="e409f898-5b54-48d8-845b-ccbfdd50db64",
             )
+            await asyncio.sleep(0)  # the recorder is stopped in a task
 
             # the peer leg was bridged, so a recorder was attached to it
             actions = service.manager.actions
@@ -2107,8 +2108,51 @@ def test_modern_ami_events() -> None:
             assert actions[0]["Action"] == "MixMonitor", actions
             assert actions[0]["Channel"] == "SIP/sev_porno-00002067", actions
 
+            # the monitor is stopped with the channel - without it Asterisk
+            # answers "No channel specified" and the file is never flushed
+            stops = [
+                item for item in actions if item["Action"] == "StopMixMonitor"
+            ]
+            assert stops, actions
+            assert stops[0].get("Channel") == "SIP/sev_porno-00002067", stops
+
     asyncio.run(scenario())
     print("ok  the modern AMI events are understood")
+
+
+def test_a_leg_is_uploaded_once() -> None:
+    """The bridge ends and the channel hangs up: one upload, not two."""
+
+    from mango_recorder.service import CallSession
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _config(Path(tmp))
+            service = RecorderService(cfg, LOG)
+            session = CallSession(
+                channel="SIP/1010-00000001",
+                row=DetectionRow(channel="SIP/1010", crmid=11),
+                created_at=datetime(2026, 12, 3, 21, 7, 40, tzinfo=timezone.utc),
+            )
+            session.files = {"rx": "a.wav", "tx": "b.wav"}
+            built = []
+
+            async def fake_wait(paths):
+                return True
+
+            def fake_build(sess):
+                built.append(sess.leg)
+                return None
+
+            service._wait_for_files = fake_wait  # type: ignore[assignment]
+            service._build_stereo = fake_build  # type: ignore[assignment]
+
+            await service._finalize_leg(session)
+            await service._finalize_leg(session)
+            assert built == [1], built
+
+    asyncio.run(scenario())
+    print("ok  a leg is uploaded once")
 
 
 def test_channel_matching_by_number() -> None:
@@ -2201,6 +2245,7 @@ def main() -> int:
     test_doctor_reads_the_env_file()
     test_ami_command_list()
     test_modern_ami_events()
+    test_a_leg_is_uploaded_once()
     test_channel_matching_by_number()
     test_unknown_is_not_a_number()
     print("\nall smoke tests passed")
