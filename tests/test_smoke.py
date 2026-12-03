@@ -15,6 +15,7 @@ import tempfile
 import wave
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import List
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -1081,6 +1082,19 @@ def test_calls_table_schema() -> None:
     store = CallStore(cfg, LOG, connect=lambda: FakeConnection())
     assert store._table == "`audit`.`calls_history`", store._table
     print("ok  calls table schema")
+
+
+def test_the_calls_table_columns_match_the_sql_file() -> None:
+    """The migration and sql/create_tables.sql describe the same table."""
+
+    from mango_recorder.calls import CALL_COLUMNS
+
+    sql = (
+        Path(__file__).resolve().parents[1] / "sql" / "create_tables.sql"
+    ).read_text(encoding="utf-8")
+    for name in CALL_COLUMNS:
+        assert f"`{name}`" in sql, name
+    print("ok  the calls table columns match the sql file")
 
 
 def test_number_ranges() -> None:
@@ -2624,6 +2638,345 @@ def test_a_call_without_files_is_stored_in_the_calls_table() -> None:
     print("ok  a call without files is stored in the calls table")
 
 
+class SlowManager(FakeManager):
+    """A manager whose answer takes a moment.
+
+    It reproduces what Panoramisk does: every event is handled in its own
+    task, so the Hangup event of the channel is processed while the
+    HangupRequest handler is still waiting for the answer of Asterisk.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.release = asyncio.Event()
+
+    async def send_action(self, action):
+        self.actions.append(dict(action))
+        if action.get("Action") == "MixMonitor":
+            return Message(
+                {
+                    "Response": "Success",
+                    "Message": "Started monitoring",
+                    "MixMonitorID": "0x55f1a2b3c4d5",
+                }
+            )
+        await self.release.wait()
+        return Message({"Response": "Success", "Message": "Stopped"})
+
+
+class LogCollector(logging.Handler):
+    """Keeps the log records of a test."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: List[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+    def messages(self) -> List[str]:
+        return [record.getMessage() for record in self.records]
+
+
+class ColumnConnection(FakeConnection):
+    """A connection that answers SHOW COLUMNS with a list of columns."""
+
+    def __init__(self, columns, rows=None):
+        super().__init__(rows)
+        self.columns = columns
+
+    def cursor(self):
+        connection = self
+
+        class Cursor(FakeCursor):
+            def execute(self, sql, args=()):
+                FakeCursor.execute(self, sql, args)
+                if sql.strip().upper().startswith("SHOW COLUMNS"):
+                    self.connection.result = [
+                        {"Field": name} for name in connection.columns
+                    ]
+                else:
+                    self.connection.result = connection.rows
+
+        return Cursor(self)
+
+
+def test_the_session_survives_a_hangup_during_the_stop() -> None:
+    """The Hangup event arrives while the recorder is being stopped.
+
+    Panoramisk handles every event in its own task.  The Hangup event takes
+    the session out of the dict while the HangupRequest handler is still
+    waiting for the answer of Asterisk - iterating over the dict itself
+    would end in "dictionary changed size during iteration".
+    """
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _config(Path(tmp))
+            service = RecorderService(cfg, LOG)
+            service.manager = SlowManager()
+            service.table.rows = [DetectionRow(channel="SIP/1010", crmid=11)]
+
+            collector = LogCollector()
+            LOG.addHandler(collector)
+            try:
+                async def event(**headers):
+                    await service.on_event(service.manager, Message(headers))
+
+                await event(
+                    Event="Newchannel",
+                    Channel="SIP/1010-00000001",
+                    CallerIDNum="1010",
+                    Uniqueid="1699999999.7",
+                    Linkedid="1699999999.7",
+                )
+                await event(
+                    Event="Newstate",
+                    Channel="SIP/1010-00000001",
+                    ChannelState="4",
+                )
+                await asyncio.sleep(0)
+
+                # the far end hangs up: the recorder is stopped, and the
+                # answer of Asterisk takes a moment
+                pending = asyncio.ensure_future(
+                    service.on_event(
+                        service.manager,
+                        Message(
+                            {
+                                "Event": "HangupRequest",
+                                "Channel": "SIP/sev_porno-00000002",
+                                "Cause": "16",
+                                "Linkedid": "1699999999.7",
+                            }
+                        ),
+                    )
+                )
+                await asyncio.sleep(0)
+
+                # meanwhile the channel is gone
+                await event(
+                    Event="Hangup",
+                    Channel="SIP/1010-00000001",
+                    Cause="16",
+                )
+
+                service.manager.release.set()
+                await pending
+                if service._tasks:
+                    await asyncio.gather(*list(service._tasks), return_exceptions=True)
+            finally:
+                LOG.removeHandler(collector)
+
+            broken = [
+                text for text in collector.messages() if "unhandled error" in text
+            ]
+            assert not broken, broken
+            stops = [
+                item
+                for item in service.manager.actions
+                if item["Action"] == "StopMixMonitor"
+            ]
+            assert stops, service.manager.actions
+            assert stops[0]["Channel"] == "SIP/1010-00000001", stops
+
+    asyncio.run(scenario())
+    print("ok  the session survives a hangup during the stop")
+
+
+def test_the_stop_never_uses_an_empty_monitor_id() -> None:
+    """An empty MixMonitorID would stop the first MixMonitor of the channel.
+
+    That may be the one of the dialplan.  When the id of our recorder is
+    unknown, the uniqueid of the channel is sent - and when that is unknown
+    too, no action is sent at all.
+    """
+
+    class NoIdManager(FakeManager):
+        async def send_action(self, action):
+            self.actions.append(dict(action))
+            if action.get("Action") == "MixMonitor":
+                # this Asterisk does not answer with the id of the recorder
+                return Message(
+                    {"Response": "Success", "Message": "Started monitoring"}
+                )
+            return Message({"Response": "Success", "Message": "Stopped"})
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _config(Path(tmp))
+            service = RecorderService(cfg, LOG)
+            service.manager = NoIdManager()
+            service.table.rows = [DetectionRow(channel="SIP/1010", crmid=11)]
+
+            async def event(**headers):
+                await service.on_event(service.manager, Message(headers))
+
+            await event(
+                Event="Newchannel",
+                Channel="SIP/1010-00000001",
+                CallerIDNum="1010",
+                Uniqueid="1699999999.7",
+            )
+            await event(
+                Event="Newstate",
+                Channel="SIP/1010-00000001",
+                ChannelState="4",
+            )
+            await asyncio.sleep(0)
+            await event(
+                Event="SoftHangupRequest",
+                Channel="SIP/1010-00000001",
+                Cause="16",
+            )
+
+            stops = [
+                item
+                for item in service.manager.actions
+                if item["Action"] == "StopMixMonitor"
+            ]
+            assert len(stops) == 1, service.manager.actions
+            # the uniqueid is the fallback - never an empty id
+            assert stops[0]["MixMonitorID"] == "1699999999.7", stops
+
+            # a channel without a uniqueid: no action at all
+            service.manager = NoIdManager()
+            service.sessions.clear()
+            await event(
+                Event="Newchannel",
+                Channel="SIP/1010-00000002",
+                CallerIDNum="1010",
+            )
+            await event(
+                Event="Newstate",
+                Channel="SIP/1010-00000002",
+                ChannelState="4",
+            )
+            await asyncio.sleep(0)
+            await event(
+                Event="SoftHangupRequest",
+                Channel="SIP/1010-00000002",
+                Cause="16",
+            )
+            stops = [
+                item
+                for item in service.manager.actions
+                if item["Action"] == "StopMixMonitor"
+            ]
+            assert not stops, service.manager.actions
+
+    asyncio.run(scenario())
+    print("ok  the stop never uses an empty monitor id")
+
+
+def test_a_wav_file_is_only_read_when_asterisk_closed_it() -> None:
+    """Asterisk fills the sizes of the WAV header in when it closes the file.
+
+    A file that is read too early has a data length of 0 and looks like an
+    empty recording.
+    """
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "call.wav"
+        with wave.open(str(path), "wb") as handle:
+            handle.setnchannels(1)
+            handle.setsampwidth(2)
+            handle.setframerate(8000)
+            handle.writeframes(b"\x00\x01" * 100)
+
+        assert audio.wav_is_complete(path)
+
+        # the header of a file that Asterisk has not closed yet
+        raw = bytearray(path.read_bytes())
+        raw[40:44] = (0).to_bytes(4, "little")
+        path.write_bytes(bytes(raw))
+        assert not audio.wav_is_complete(path)
+
+        # a raw file (the D option) cannot be checked this way
+        raw_file = Path(tmp) / "call.raw"
+        raw_file.write_bytes(b"\x00\x01" * 100)
+        assert audio.wav_is_complete(raw_file)
+
+        # a file that does not exist
+        assert not audio.wav_is_complete(Path(tmp) / "nothing.wav")
+    print("ok  a wav file is only read when Asterisk closed it")
+
+
+def test_the_calls_table_is_written_with_the_columns_it_has() -> None:
+    """A calls table of an older version keeps working.
+
+    Only the columns that the table really has are written - otherwise the
+    INSERT fails with "Unknown column" and no call is stored at all.
+    """
+
+    from mango_recorder.calls import CallStore
+    from mango_recorder.mango_api import CallMeta
+
+    class Row:
+        crmid = 11
+        member_id = None
+
+    class Session:
+        channel = "SIP/1010-00000001"
+        uniqueid = "1699999999.7"
+        linkedid = "1699999999.8"
+        row = Row()
+        created_at = datetime(2026, 12, 1, 21, 39, 58, tzinfo=timezone.utc)
+        started_at = None
+        stopped_at = None
+        leg = 1
+        direction_source = "ami:origin:internal"
+
+    cfg = _config(Path("."))
+    cfg.calls.enabled = True
+    connection = ColumnConnection(["channel", "crmid", "status", "wav_file"])
+    store = CallStore(cfg, LOG, connect=lambda: connection)
+    assert store.check() is True
+
+    meta = CallMeta(
+        crmid=11,
+        direction="OUT",
+        from_number="1010",
+        to_number="375291234567",
+        created_utc=Session.created_at,
+        member_channel=-1,
+    )
+    call_id = store.create(Session(), meta, "{}", "mango_11_x.wav")
+    assert call_id == 42, call_id
+
+    insert = [s for s in connection.statements if s[0].upper().startswith("INSERT")]
+    assert len(insert) == 1, connection.statements
+    sql = insert[0][0]
+    assert "`leg`" not in sql, sql
+    assert "`linkedid`" not in sql, sql
+    assert "`status`" in sql and "`wav_file`" in sql, sql
+    assert sql.count("%s") == 4, sql
+    assert store.missing_columns(), store.missing_columns()
+    print("ok  the calls table is written with the columns it has")
+
+
+def test_the_calls_table_write_test() -> None:
+    """--check writes a row, reads it back and removes it again."""
+
+    from mango_recorder.calls import CallStore
+
+    cfg = _config(Path("."))
+    cfg.calls.enabled = True
+    connection = ColumnConnection(
+        ["id", "channel", "crmid", "status"],
+        rows=[{"id": 42, "channel": "self-test"}],
+    )
+    store = CallStore(cfg, LOG, connect=lambda: connection)
+
+    ok, message = store.self_test()
+    assert ok, message
+    inserts = [s for s in connection.statements if s[0].upper().startswith("INSERT")]
+    deletes = [s for s in connection.statements if s[0].upper().startswith("DELETE")]
+    assert len(inserts) == 1, connection.statements
+    assert len(deletes) == 1, connection.statements
+    print("ok  the calls table write test")
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     test_raw_to_wav()
@@ -2651,6 +3004,7 @@ def main() -> int:
     test_direction_from_the_table()
     test_calls_store()
     test_calls_table_schema()
+    test_the_calls_table_columns_match_the_sql_file()
     test_service_flow()
     test_service_flow_interleave()
     test_error_keeps_the_body()
@@ -2671,6 +3025,11 @@ def main() -> int:
     test_the_monitored_directory_is_only_read_when_it_is_configured()
     test_a_call_without_files_is_stored_in_the_calls_table()
     test_the_monitored_directory_is_read_from_asterisk_conf()
+    test_the_session_survives_a_hangup_during_the_stop()
+    test_the_stop_never_uses_an_empty_monitor_id()
+    test_a_wav_file_is_only_read_when_asterisk_closed_it()
+    test_the_calls_table_is_written_with_the_columns_it_has()
+    test_the_calls_table_write_test()
     print("\nall smoke tests passed")
     return 0
 

@@ -3,6 +3,7 @@
     python -m mango_recorder --config config.yaml          # run the service
     python -m mango_recorder --config config.yaml --check  # validate everything
     python -m mango_recorder --config config.yaml --dump-table
+    python -m mango_recorder --config config.yaml --migrate-calls
     python -m mango_recorder --config config.yaml --users   # the MANGO staff list
     python -m mango_recorder --config config.yaml --user 307
     python -m mango_recorder --config config.yaml --check-crmid
@@ -116,6 +117,83 @@ def _check_recording_dirs(cfg: AppConfig, log: logging.Logger) -> int:
         else:
             log.info("the directory %s is ready", directory)
     return status
+
+
+def _check_calls_table(cfg: AppConfig, log: logging.Logger, config: str = "") -> int:
+    """The calls table: its columns, its last rows and a write test.
+
+    The write test is the important part: it proves that the MySQL user may
+    write into the table - without that, no call ever shows up there.
+    """
+
+    from .calls import CallStore
+
+    store = CallStore(cfg, log)
+    log.info("calls table: %s", store.table_name)
+    if not store.check():
+        log.error(
+            "the calls table %s is not usable - the calls are NOT stored",
+            store.table_name,
+        )
+        return 1
+
+    missing = store.missing_columns()
+    if missing:
+        log.warning(
+            "the calls table %s does not have the column(s) %s - they are not "
+            "written; add them with: python -m mango_recorder --config %s "
+            "--migrate-calls",
+            store.table_name,
+            ", ".join(missing),
+            config or "config.yaml",
+        )
+
+    rows = store.last_rows(5)
+    if rows:
+        log.info("the last rows of %s:", store.table_name)
+        for row in rows:
+            log.info(
+                "  #%s %s crmid=%s %s %s %s",
+                row.get("id"),
+                row.get("channel"),
+                row.get("crmid"),
+                row.get("direction"),
+                row.get("started_at"),
+                row.get("status"),
+            )
+    else:
+        log.info("%s is empty", store.table_name)
+
+    ok, message = store.self_test()
+    if ok:
+        log.info("the calls table can be written: %s", message)
+    else:
+        log.error("the calls table cannot be written: %s", message)
+        return 1
+    return 0
+
+
+def _migrate_calls_table(cfg: AppConfig, log: logging.Logger) -> int:
+    """Add the columns that the calls table does not have yet."""
+
+    from .calls import CallStore
+
+    store = CallStore(cfg, log)
+    if not store.check():
+        log.error("the calls table %s is not usable", store.table_name)
+        return 1
+    added, failed = store.migrate()
+    if added:
+        log.info(
+            "the column(s) %s were added to %s",
+            ", ".join(added),
+            store.table_name,
+        )
+    else:
+        log.info("%s has every column the recorder needs", store.table_name)
+    for message in failed:
+        log.error("%s", message)
+    return 1 if failed else 0
 
 
 async def _check_ami(cfg: AppConfig, log: logging.Logger) -> int:
@@ -271,6 +349,11 @@ def main(argv=None) -> int:
         "--dump-table", action="store_true", help="print the detection table and exit"
     )
     parser.add_argument(
+        "--migrate-calls",
+        action="store_true",
+        help="add the columns that the calls table does not have yet, then exit",
+    )
+    parser.add_argument(
         "--users",
         action="store_true",
         help="print the MANGO staff list with the user_id of every employee",
@@ -355,6 +438,9 @@ def main(argv=None) -> int:
     if args.check_crmid:
         return _check_crmid(cfg, log)
 
+    if args.migrate_calls:
+        return _migrate_calls_table(cfg, log)
+
     if args.check or args.dump_table:
         status = _check_database(cfg, log)
         if status != 0:
@@ -362,8 +448,9 @@ def main(argv=None) -> int:
         if args.dump_table and not args.check:
             return 0
         dirs = _check_recording_dirs(cfg, log)
+        calls = _check_calls_table(cfg, log, args.config)
         ami = _run_ami_check(cfg, log)
-        return ami or dirs
+        return ami or calls or dirs
 
     service = RecorderService(cfg, log)
     try:

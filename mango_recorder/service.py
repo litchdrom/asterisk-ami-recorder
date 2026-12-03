@@ -31,7 +31,7 @@ from typing import Dict, List, Optional, Set, Tuple
 from panoramisk import Manager
 
 from . import audio
-from .calls import STATUS_SKIPPED, CallStore
+from .calls import STATUS_PENDING, STATUS_SKIPPED, CallStore
 from .config import AppConfig
 from .detection import (
     DetectionTable,
@@ -745,7 +745,14 @@ class RecorderService:
         return await asyncio.wait_for(self.manager.send_action(action), timeout=timeout)
 
     async def _stop_recording(self, session: CallSession) -> None:
-        """Stop the MixMonitor of the current leg - it flushes the file."""
+        """Stop the MixMonitor of the current leg - it flushes the file.
+
+        The action is best effort: when the channel is already gone,
+        Asterisk closes the recorder with the channel and writes the files
+        all the same.  The only thing that must not happen is a stop with an
+        **empty** MixMonitorID: Asterisk would then stop the *first*
+        MixMonitor of the channel, and that may be the one of the dialplan.
+        """
 
         if not session.recording or self.manager is None:
             return
@@ -764,23 +771,47 @@ class RecorderService:
             }
             if session.mixmonitor_id:
                 action["MixMonitorID"] = session.mixmonitor_id
-            else:
-                self.log.warning(
-                    "the id of the recorder of %s is unknown, Asterisk stops "
-                    "the first MixMonitor of the channel",
+            elif session.uniqueid:
+                # Asterisk did not answer with the id of the recorder.  The
+                # uniqueid of the channel is the id of the monitor on the
+                # older Asterisk versions; on the newer ones the lookup
+                # fails and nothing is stopped - which is the safe way:
+                # the recorder of the dialplan keeps running.
+                action["MixMonitorID"] = session.uniqueid
+                self.log.info(
+                    "the id of the recorder of %s is unknown, the uniqueid of "
+                    "the channel is sent instead (Asterisk stops the recorder "
+                    "only when it knows it under that id)",
                     session.channel,
                 )
+            else:
+                self.log.warning(
+                    "neither the id of the recorder nor the uniqueid of %s are "
+                    "known: the recorder is not stopped by hand, Asterisk closes "
+                    "it with the channel",
+                    session.channel,
+                )
+                return
             response = await self._send_action(action)
             if getattr(response, "success", False):
                 self.log.info("recording stopped on %s", session.channel)
             else:
                 message = _header(response, "Message") or str(response)
-                if "no such channel" in message.lower():
+                lowered = message.lower()
+                if "no such channel" in lowered:
                     # The channel is already gone.  Asterisk closes the
                     # recorder with the channel and writes the files.
                     self.log.info(
                         "the channel %s was already destroyed, Asterisk flushes "
                         "the recording itself",
+                        session.channel,
+                    )
+                elif "could not stop monitoring" in lowered:
+                    # Asterisk did not find our recorder under that id: it
+                    # closes the recorder with the channel all the same.
+                    self.log.info(
+                        "Asterisk did not find the recorder of %s (it closes it "
+                        "with the channel)",
                         session.channel,
                     )
                 else:
@@ -826,7 +857,11 @@ class RecorderService:
             return
 
         linkedid = _header(message, "Linkedid")
-        for candidate in self.sessions.values():
+        # The dict is copied: the Hangup event of the channel is handled
+        # while this handler waits for the answer of Asterisk, and it takes
+        # the session out of the dict.  Iterating over the dict itself
+        # would end in "dictionary changed size during iteration".
+        for candidate in list(self.sessions.values()):
             if not candidate.recording:
                 continue
             if candidate.peer != channel and not (
@@ -1013,8 +1048,9 @@ class RecorderService:
             if not session.mixmonitor_id:
                 self.log.warning(
                     "Asterisk did not answer with the id of the recorder on %s "
-                    "(the 'i' option is not supported?): the StopMixMonitor "
-                    "may stop another MixMonitor of the channel",
+                    "(the 'i' option is not supported?): the uniqueid of the "
+                    "channel is sent to StopMixMonitor instead, so no other "
+                    "MixMonitor of the channel is stopped",
                     session.channel,
                 )
         else:
@@ -1033,6 +1069,32 @@ class RecorderService:
             # every leg is already closed - there is nothing left to do
             return
         await self._finalize_leg(session, leg)
+
+    async def _store_call(
+        self,
+        session: CallSession,
+        meta,
+        json_body: str,
+        wav_name: str,
+        leg: Optional[CallLeg] = None,
+        status: str = STATUS_PENDING,
+    ) -> Optional[int]:
+        """Write the call into the calls table.
+
+        A call that cannot be written is reported: the calls table is the
+        history of the monitored calls, a call that is missing there is lost.
+        """
+
+        call_id = await asyncio.to_thread(
+            self.store.create, session, meta, json_body, wav_name, status, leg
+        )
+        if call_id is None:
+            self.log.error(
+                "the call %s is NOT in the calls table %s - see the error above",
+                session.channel,
+                getattr(self.store, "table_name", "detectionm_calls"),
+            )
+        return call_id
 
     async def _finalize_leg(
         self, session: CallSession, leg: Optional[CallLeg] = None
@@ -1062,15 +1124,7 @@ class RecorderService:
                 )
                 session.errors.append(session.skip_reason)
                 meta = self._build_meta(session, leg)
-                await asyncio.to_thread(
-                    self.store.create,
-                    session,
-                    meta,
-                    "",
-                    "",
-                    STATUS_SKIPPED,
-                    leg,
-                )
+                await self._store_call(session, meta, "", "", leg, STATUS_SKIPPED)
                 return
 
             if not leg.files:
@@ -1079,8 +1133,8 @@ class RecorderService:
                 json_body = self.mango.serialize(
                     meta.to_payload(self.cfg.mango.id_field)
                 )
-                call_id = await asyncio.to_thread(
-                    self.store.create, session, meta, json_body, "", leg=leg
+                call_id = await self._store_call(
+                    session, meta, json_body, "", leg
                 )
                 await asyncio.to_thread(
                     self.store.finish,
@@ -1099,8 +1153,8 @@ class RecorderService:
             # that cannot be uploaded has to be visible in the table all the
             # same.
             wav_name = f"{self._base_name(session, leg.index)}.wav"
-            call_id = await asyncio.to_thread(
-                self.store.create, session, meta, json_body, wav_name, leg=leg
+            call_id = await self._store_call(
+                session, meta, json_body, wav_name, leg
             )
 
             sources = await self._wait_for_files(session, leg)
@@ -1292,7 +1346,13 @@ class RecorderService:
     async def _wait_for_files(
         self, session: CallSession, leg: CallLeg
     ) -> List[Path]:
-        """Wait until every recording file exists and stopped growing."""
+        """Wait until every recording file exists and is finished.
+
+        A file is finished when it does not grow any more **and** Asterisk has
+        closed it: the sizes in the WAV header are only filled in when the
+        file is closed.  A file that is read too early looks like an empty
+        recording.
+        """
 
         deadline = time.monotonic() + self.cfg.recording.wait_for_file_seconds
         expected = len(leg.files)
@@ -1313,10 +1373,23 @@ class RecorderService:
                 if previous and all(
                     sizes[key] == previous.get(key) for key in sizes
                 ):
-                    return list(leg.file_paths.values())
+                    if await asyncio.to_thread(self._files_are_finished, leg.file_paths):
+                        return list(leg.file_paths.values())
             previous = sizes
             await asyncio.sleep(0.5)
         return []
+
+    @staticmethod
+    def _files_are_finished(paths: Dict[str, Path]) -> bool:
+        """True when Asterisk closed every file (the WAV header is final)."""
+
+        for path in paths.values():
+            try:
+                if not audio.wav_is_complete(path):
+                    return False
+            except OSError:
+                return False
+        return True
 
     def _build_stereo(self, session: CallSession, leg: CallLeg) -> Optional[Path]:
         """Convert the MixMonitor output into a stereo WAV."""

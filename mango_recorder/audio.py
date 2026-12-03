@@ -63,6 +63,36 @@ def probe_wav(path: str | Path) -> WavInfo:
         raise AudioError(f"cannot read WAV {path}: {exc}") from exc
 
 
+def wav_is_complete(path: str | Path) -> bool:
+    """True when Asterisk has closed the WAV file.
+
+    Asterisk writes the header of a MixMonitor file when it opens it, but
+    the sizes in that header are only filled in when the file is closed
+    (``update_header()`` in ``formats/format_wav.c``).  A file that is still
+    being written therefore has a data length of 0 - it looks like an empty
+    recording and must not be read yet.
+
+    A file that is not a WAV file at all (the ``.raw`` of the ``D`` option)
+    cannot be checked this way; the size of the file decides then.
+    """
+
+    path = Path(path)
+    try:
+        size = path.stat().st_size
+        with open(path, "rb") as handle:
+            header = handle.read(44)
+    except OSError:
+        return False
+
+    if len(header) < 44 or header[:4] != b"RIFF" or header[8:12] != b"WAVE":
+        # not a WAV file: nothing to check
+        return True
+
+    data_length = int.from_bytes(header[40:44], "little")
+    # the data of a MixMonitor file starts 44 bytes in
+    return data_length + 44 == size
+
+
 def raw_to_wav(
     raw_path: str | Path,
     wav_path: str | Path,
