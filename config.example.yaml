@@ -110,7 +110,13 @@ recording:
   mode: "split"                                    # split (r/t -> stereo wav) | interleave (D -> raw)
   raw_sample_rate: 8000                            # only used by mode: interleave
   start_on: "answered"                             # answered | created
-  mixmonitor_options: ""                           # extra options, e.g. "b" (only while bridged)
+  # Extra options for the MixMonitor action, e.g. "b" (only while bridged),
+  # "p" (beep) or "S" (silence between the two streams).  They may be
+  # written with commas here, but they are sent to Asterisk WITHOUT commas:
+  # Asterisk splits the arguments of the MixMonitor application at every
+  # comma that is not inside brackets, so "r(a),t(b)" would make "t(b)" the
+  # command of the application - the transmit file would never be written.
+  mixmonitor_options: ""
   # Ask Asterisk for the id of our recorder ("i" option).  A channel can carry
   # more than one MixMonitor (the dialplan may run one of its own), and only
   # the id tells Asterisk which one to stop.  Turn it off for an Asterisk that

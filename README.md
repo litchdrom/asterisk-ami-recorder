@@ -398,8 +398,28 @@ looked for there — the monitored directory of the PBX is never searched:
 ```
 Action: MixMonitor
 Channel: SIP/1010-00002074
-Options: r(/var/spool/asterisk/monitor/dan/mango_406797983_632170215240-rx.wav),t(/var/spool/asterisk/monitor/dan/mango_406797983_632170215240-tx.wav),i(MANGO_MIXMONITOR_ID)
+Options: r(/var/spool/asterisk/monitor/dan/mango_406797983_632170215240-rx.wav)t(/var/spool/asterisk/monitor/dan/mango_406797983_632170215240-tx.wav)i(MANGO_MIXMONITOR_ID)
 ```
+
+**The options are not separated by commas.** Asterisk builds the arguments of
+the application as `file,options,command` and cuts that string into three
+parts at every comma that is not inside brackets. With
+`r(a),t(b),i(VAR)` the application would see
+
+| part | value | what Asterisk does with it |
+|---|---|---|
+| file | *(empty)* | the mixed stream, not written |
+| options | `r(a)` | the receive file — and nothing else |
+| command | `t(b),i(VAR),` | **run as a shell command** when the recording is over |
+
+So the transmit file was never written, the `i()` option was lost (and with it
+the id of the recorder — Asterisk answers the action without a
+`MixMonitorID`), and Asterisk tried to execute the rest of the options as a
+shell command. The options are therefore sent **without** commas; the option
+parser of Asterisk reads them one after another and ignores a comma anyway.
+
+`recording.mixmonitor_options` may still be written with commas in the
+configuration (`"b,S"`); they are removed before the action is sent.
 
 A relative name would land in the monitored directory of Asterisk
 (`…/monitor/`), while the recorder looks in `…/monitor/dan/` — the two would
@@ -455,6 +475,8 @@ Every MixMonitor has its own id in Asterisk, and `StopMixMonitor` stops the one
 that is named. The recorder therefore asks for that id (`i(MANGO_MIXMONITOR_ID)`
 in the options of the action — Asterisk answers it in the `MixMonitorID`
 header) and stops **its own** recorder, never the main one of the dialplan.
+The option only arrives when the options are sent **without commas** — see
+[Where the recordings are looked for](#where-the-recordings-are-looked-for).
 
 **An empty `MixMonitorID` is never sent.** Without an id, Asterisk stops the
 *first* MixMonitor of the channel — which may be the one of the dialplan. When
@@ -809,7 +831,7 @@ longer.
 | `the recording files of … are not there` | Asterisk writes into another directory than the one of the recorder: the log lists what every directory holds, see [Where the recordings are looked for](#where-the-recordings-are-looked-for) |
 | `StopMixMonitor rejected … No such channel` | the channel was already destroyed — the recorder stops it earlier now, at the hangup request; the files are flushed by Asterisk itself |
 | `StopMixMonitor rejected … Could not stop monitoring channel` | Asterisk does not know the id of our recorder: `recording.request_mixmonitor_id` must be `true` and the Asterisk version must know the `i` option. Nothing was stopped — the recorder of the dialplan keeps running |
-| `Asterisk did not answer with the id of the recorder` | the same, only a note: the uniqueid of the channel is sent instead, so no other MixMonitor is stopped |
+| `Asterisk did not answer with the id of the recorder` | the options of the action must not contain a comma: Asterisk cuts them off there and the `i()` option is lost — see [Where the recordings are looked for](#where-the-recordings-are-looked-for) |
 | `the channel … was already destroyed, Asterisk flushes the recording itself` | the same, only a note: the files are waited for |
 | `unhandled error while processing AMI event HangupRequest` | fixed: the events are handled in parallel, the session list is copied before it is walked |
 | `upload failed ... 3129` | a mono file was sent; check `recording.mode` and `mango.diarization` |

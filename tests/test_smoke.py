@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import struct
 import sys
 import tempfile
@@ -376,8 +377,9 @@ def test_service_flow_interleave() -> None:
             action = service.manager.actions[0]
             assert action["Action"] == "MixMonitor"
             assert action["File"].endswith(".raw"), action
-            # the "i" option: Asterisk answers with the id of the recorder
-            assert action["Options"] == "D,i(MANGO_MIXMONITOR_ID)", action
+            # the "i" option: Asterisk answers with the id of the recorder.
+            # No comma: Asterisk would cut the options off there.
+            assert action["Options"] == "Di(MANGO_MIXMONITOR_ID)", action
 
             raw_name = action["File"]
             (directory / raw_name).write_bytes(
@@ -2409,12 +2411,8 @@ def test_the_files_are_written_into_the_recording_directory() -> None:
 
             action = service.manager.actions[-1]
             assert action["Action"] == "MixMonitor", action
-            names = [
-                part.split("(", 1)[1].rstrip(")")
-                for part in action["Options"].split(",")
-                if part.startswith(("r(", "t("))
-            ]
-            assert len(names) == 2, names
+            names = re.findall(r"[rt]\(([^)]*)\)", action["Options"])
+            assert len(names) == 2, action["Options"]
             for name in names:
                 # the full path, inside the directory of the recorder
                 assert str(recorder) in name, name
@@ -2699,6 +2697,66 @@ class ColumnConnection(FakeConnection):
                     self.connection.result = connection.rows
 
         return Cursor(self)
+
+
+def test_the_options_of_mixmonitor_have_no_commas() -> None:
+    """Asterisk splits the arguments of MixMonitor at every comma.
+
+    ``manager_mixmonitor`` builds ``file,options,command`` and
+    ``mixmonitor_exec`` cuts that string into three parts at every comma
+    that is not inside brackets.  With ``r(a),t(b),i(VAR)`` the application
+    would see ``r(a)`` as its options, ``t(b)`` as its *command* and would
+    lose the id of the recorder: the transmit file would never be written
+    and Asterisk would not answer with a MixMonitorID.
+    """
+
+    from mango_recorder.service import _split_options
+
+    assert _split_options("b,S") == ["b", "S"]
+    assert _split_options("b, S , p") == ["b", "S", "p"]
+    # a comma inside an argument belongs to the argument
+    assert _split_options("m(1111@default,2222@default)") == [
+        "m(1111@default,2222@default)"
+    ]
+    assert _split_options("") == []
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _config(Path(tmp))
+            cfg.recording.mixmonitor_options = "b,S"
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [DetectionRow(channel="SIP/1010", crmid=11)]
+
+            async def event(**headers):
+                await service.on_event(service.manager, Message(headers))
+
+            await event(
+                Event="Newchannel",
+                Channel="SIP/1010-00000001",
+                CallerIDNum="1010",
+                Uniqueid="1699999999.7",
+            )
+            await event(
+                Event="Newstate",
+                Channel="SIP/1010-00000001",
+                ChannelState="4",
+            )
+            await asyncio.sleep(0)
+
+            action = service.manager.actions[-1]
+            assert action["Action"] == "MixMonitor", action
+            options = action["Options"]
+            # no comma: Asterisk would cut the options off there
+            assert "," not in options, options
+            # every option is there
+            assert "r(" in options, options
+            assert "t(" in options, options
+            assert "i(MANGO_MIXMONITOR_ID)" in options, options
+            assert "b" in options and "S" in options, options
+
+    asyncio.run(scenario())
+    print("ok  the options of mixmonitor have no commas")
 
 
 def test_the_session_survives_a_hangup_during_the_stop() -> None:
@@ -3026,6 +3084,7 @@ def main() -> int:
     test_a_call_without_files_is_stored_in_the_calls_table()
     test_the_monitored_directory_is_read_from_asterisk_conf()
     test_the_session_survives_a_hangup_during_the_stop()
+    test_the_options_of_mixmonitor_have_no_commas()
     test_the_stop_never_uses_an_empty_monitor_id()
     test_a_wav_file_is_only_read_when_asterisk_closed_it()
     test_the_calls_table_is_written_with_the_columns_it_has()

@@ -194,6 +194,9 @@ class RecordingConfig:
     # "created" starts it as soon as the channel appears.
     start_on: str = "answered"
     # Extra MixMonitor options, e.g. "b" (only while bridged) or "p" (beep).
+    # They may be written with commas here ("b,S"), but they are sent to
+    # Asterisk **without** commas: Asterisk splits the arguments of the
+    # MixMonitor application at every comma that is not inside brackets.
     mixmonitor_options: str = ""
     # Ask Asterisk for the id of our recorder ("i" option).  The id is
     # needed to stop *our* recorder: a channel can carry more than one

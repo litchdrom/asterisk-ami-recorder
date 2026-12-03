@@ -83,6 +83,33 @@ def _duration(start: Optional[datetime], stop: Optional[datetime]) -> Optional[f
     return (stop - start).total_seconds()
 
 
+def _split_options(text: str) -> List[str]:
+    """Split a list of MixMonitor options at its commas.
+
+    Asterisk splits the arguments of the MixMonitor application at every
+    comma that is not inside brackets.  A comma between two options would
+    therefore cut the options off: everything behind it becomes the
+    *command* of the application.  The options are sent without commas,
+    this function only splits the options of the configuration.
+    """
+
+    parts: List[str] = []
+    current: List[str] = []
+    depth = 0
+    for char in text or "":
+        if char in "([":
+            depth += 1
+        elif char in ")]":
+            depth = max(0, depth - 1)
+        if char == "," and depth == 0:
+            parts.append("".join(current))
+            current = []
+            continue
+        current.append(char)
+    parts.append("".join(current))
+    return [part.strip() for part in parts if part.strip()]
+
+
 def _header(message, key: str, default: str = "") -> str:
     """Read a header from an AMI message, tolerating lists and missing keys."""
 
@@ -1008,12 +1035,18 @@ class RecorderService:
             options.append(f"t({directory / tx_name if absolute else tx_name})")
 
         if self.cfg.recording.mixmonitor_options:
-            options.append(self.cfg.recording.mixmonitor_options)
+            options.extend(_split_options(self.cfg.recording.mixmonitor_options))
         if self.cfg.recording.request_mixmonitor_id:
             # Asterisk stores the id of the recorder in this channel
             # variable and answers the action with it.
             options.append(f"i({MIXMONITOR_ID_VAR})")
-        action["Options"] = ",".join(options)
+        # The options are NOT separated by commas.  Asterisk splits the
+        # arguments of the MixMonitor application at every comma that is not
+        # inside brackets: with "r(a),t(b)" the application would see
+        # "r(a)" as its options and "t(b)" as its *command* - the transmit
+        # file would never be written and every option behind the comma
+        # (the id of the recorder) would be lost.
+        action["Options"] = "".join(options)
 
         try:
             response = await self._send_action(action)
