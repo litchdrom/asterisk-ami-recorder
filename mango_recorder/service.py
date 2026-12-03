@@ -1124,6 +1124,13 @@ class RecorderService:
 
         if not self.store.available:
             return
+        if self.mango.is_blocked():
+            self.log.warning(
+                "MANGO is blocking this client for another %d s (too many invalid "
+                "requests) - the retry is postponed",
+                self.mango.blocked_seconds(),
+            )
+            return
         rows = await asyncio.to_thread(
             self.store.pending, self.cfg.calls.retry_batch
         )

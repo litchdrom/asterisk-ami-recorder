@@ -228,6 +228,11 @@ class MangoConfig:
     timeout: int = 120
     retries: int = 2
     verify_tls: bool = True
+    # MANGO allows one invalid request per two minutes.  The second one
+    # inside that window is answered with HTTP 401 and every further request
+    # is rejected for two minutes.  After a 401 the recorder waits this long
+    # instead of making the block last longer.
+    unauthorized_block_seconds: int = 120
 
 
 @dataclass
@@ -326,6 +331,8 @@ class AppConfig:
             )
         if self.mango.id_field not in ("user_id", "member_id"):
             raise ConfigError("mango.id_field must be 'user_id' or 'member_id'")
+        if self.mango.unauthorized_block_seconds < 0:
+            raise ConfigError("mango.unauthorized_block_seconds must not be negative")
         if self.mango.employee_side not in ("rx", "tx"):
             raise ConfigError("mango.employee_side must be 'rx' or 'tx'")
         if self.mango.member_channel not in ("auto", "1", "-1"):
@@ -342,3 +349,57 @@ class AppConfig:
             raise ConfigError("detection.default_direction must be 'IN' or 'OUT'")
         if self.detection.direction_rule not in ("origin", "dial"):
             raise ConfigError("detection.direction_rule must be 'origin' or 'dial'")
+
+
+def mango_config_from_env() -> MangoConfig:
+    """A MANGO configuration from the environment only.
+
+    It is used by the tools that do not need the rest of the configuration
+    (the staff list, the diagnosis of the API).
+    """
+
+    cfg = MangoConfig(
+        api_key=os.environ.get("MANGO_API_KEY", ""),
+        api_salt=os.environ.get("MANGO_API_SALT", ""),
+    )
+    base = os.environ.get("MANGO_BASE_URL", "").rstrip("/")
+    if base:
+        cfg.url = f"{base}/offline_record/recognize"
+    users_url = os.environ.get("MANGO_USERS_URL", "")
+    if users_url:
+        cfg.users_url = users_url
+    return cfg
+
+
+def mango_config_from_file(
+    path: str | Path, env_file: str | Path | None = None
+) -> MangoConfig:
+    """Only the ``mango`` section of a config file.
+
+    The other sections may need variables that are not set (the MySQL
+    password, the AMI secret), and the diagnosis of the API has to work
+    anyway.
+    """
+
+    cfg_path = Path(path)
+    if not cfg_path.is_file():
+        raise ConfigError(f"config file not found: {cfg_path}")
+    raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+    if not isinstance(raw, dict):
+        raise ConfigError("config root must be a mapping")
+
+    named = ""
+    if env_file:
+        named = str(env_file)
+    elif raw.get("env_file"):
+        named = str(raw["env_file"])
+        if not os.path.isabs(named):
+            named = str(cfg_path.resolve().parent / named)
+    env_path = find_env_file(cfg_path, named)
+    if env_path:
+        apply_env_file(env_path)
+
+    section = raw.get("mango") or {}
+    if not isinstance(section, dict):
+        raise ConfigError("the mango section of the config file must be a mapping")
+    return _section(MangoConfig, _expand_env(section))

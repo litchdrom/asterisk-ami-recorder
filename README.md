@@ -432,6 +432,9 @@ it off).
 # what the detection table currently contains
 .venv/bin/python -m mango_recorder --config config.yaml --dump-table
 
+# one signed request to MANGO, with the whole answer (see section 6)
+.venv/bin/python -m mango_recorder --config config.yaml --doctor
+
 # run it
 .venv/bin/python -m mango_recorder --config config.yaml
 ```
@@ -580,6 +583,55 @@ it is sent as is instead of being calculated.
 * a wrong signature is an authorisation error (HTTP 401/403 or a result code
   outside the table) — check `mango.api_key` and `mango.api_salt` first
 
+### HTTP 401: what it really means
+
+MANGO does **not** answer a wrong request with 401.  A wrong request is
+answered with a **3xxx code inside the JSON body** (`3100`, `3103`, `3104`,
+…) and an HTTP code of the 2xx/4xx class.  **HTTP 401 comes from the
+authorisation layer**, and it has three possible reasons:
+
+| What the server answers | What it means | What to do |
+|---|---|---|
+| `{"name":"Unauthorized","message":"Your request was made with invalid credentials.",...}` | the api key, the salt or the signature do not match, **or** the source IP is not allowed for the API connector | check `mango.api_key` («Уникальный код вашей АТС») and `mango.api_salt` («Ключ для создания подписи») in **ВАТС → Интеграции → API коннектор** — they are different strings, do not mix them up; check that the key belongs to this ВАТС and was not regenerated; add the source IP of the Asterisk host to the list of allowed addresses |
+| `{"result":3100,...}` / any 3xxx | the request itself is wrong — the endpoint, a parameter or the body | the `fields` of the answer name the parameter that is wrong |
+| `{"result":5201}` | the API connector is not connected to the ВАТС | connect it in the personal account |
+
+And the trap: **MANGO allows one invalid request per two minutes.**  The
+second invalid request inside that window is answered with **HTTP 401**, and
+every further request is rejected for two minutes.  A recorder that retries
+therefore hides the real error (the 3xxx code) behind a 401 that is only the
+block.  So the first thing to do after a 401 is to **wait two minutes without
+a single request** and then send exactly **one** request and read its body.
+
+#### The doctor
+
+```console
+# one signed request, everything printed
+python3 -m mango_recorder --config config.yaml --doctor
+
+# the same as a script, without installing the package
+python3 scripts/mango_doctor.py --config config.yaml
+
+# wait out the block first, then send exactly one request
+python3 scripts/mango_doctor.py --config config.yaml --wait 130
+
+# the upload endpoint with a real file
+python3 scripts/mango_doctor.py --config config.yaml --wav call.wav
+
+# only the local checks, no request at all
+python3 scripts/mango_doctor.py --config config.yaml --no-request
+```
+
+The doctor prints the URL, the fingerprint of the two secrets (never the
+secrets themselves), the IP address this host uses to reach the API, the
+negotiated TLS version, the status, the **complete body** of the answer and
+what to do next.
+
+The recorder does the same: the body of the answer is in the log line and in
+the `error` column of the calls table, and after a 401 the client waits
+`mango.unauthorized_block_seconds` (120 s) instead of making the block last
+longer.
+
 ## 7. Troubleshooting
 
 | Symptom | Cause / fix |
@@ -590,6 +642,7 @@ it is sent as is instead of being calculated.
 | `upload failed ... 3129` | a mono file was sent; check `recording.mode` and `mango.diarization` |
 | `upload failed ... 3300` | `crmid` is not a known MANGO user/member id — `--check-crmid` shows which rows are wrong |
 | `upload failed ... HTTP 413` | the file is over the 100 MB limit, or the call was longer than 30 min |
+| every upload answers `HTTP 401` | see [HTTP 401: what it really means](#http-401-what-it-really-means) — it is the authorisation layer: wrong key/salt, a source IP that is not allowed, or the block after an invalid request |
 | no recording at all | `start_on: answered` and the channel never reaches state 4 → try `start_on: created` |
 | the call is detected but never uploaded | it was an internal call: the first channel is a peer and the dialled number is short (`detection.peer_internal_digit_lengths`) |
 | the direction is wrong for some calls | look at `direction_source` in the audit log, it names the rule that decided |
@@ -606,13 +659,15 @@ mango_recorder/
 ├── audio.py       raw -> stereo WAV, r/t -> stereo WAV
 ├── mango_api.py   MANGO OFFICE multipart client and result code handling
 ├── users.py       MANGO OFFICE staff list, extension -> user_id, crmid check
+├── diagnose.py    one signed request, the whole answer, the verdict
 ├── service.py     AMI event handling, recording trigger, upload, audit log
-└── __main__.py    CLI (--check / --dump-table / --users / --check-crmid)
+└── __main__.py    CLI (--check / --dump-table / --users / --check-crmid / --doctor)
 sql/create_tables.sql   detectionm + detectionm_calls
 scripts/
 ├── mango_request.sh      signed request to any VPBX endpoint (curl)
 ├── mango_check_sign.py   find out which body a given signature was made of
 ├── mango_diagnose.py     step by step check of the MANGO credentials
+├── mango_doctor.py       diagnose the API: one signed request, the whole answer
 └── mango_users.py        the MANGO staff list: extension -> user_id
 tests/test_smoke.py      offline test suite (no Asterisk, no MySQL, no network)
 config.example.yaml      every option, documented
@@ -632,5 +687,7 @@ python3 -m venv .venv
 It covers the raw → WAV conversion, the r/t → stereo merge, the channel
 matching, the payload and the MANGO signature (including that the bytes that
 are signed are the bytes that go on the wire), the staff list parsing and its
-signature, the `crmid` check, the calls store and both recording modes.
+signature, the `crmid` check, the calls store and both recording modes, the
+answer of the API (the body of a 401 or of a 3xxx answer is kept) and the
+block that follows a 401.
 

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import sys
 from pathlib import Path
@@ -19,8 +20,9 @@ from typing import List, Optional
 
 from panoramisk import Manager
 
-from .config import AppConfig, ConfigError
+from .config import AppConfig, ConfigError, MangoConfig, mango_config_from_file
 from .detection import DetectionTable
+from .diagnose import doctor
 from .mango_api import MangoApiError, MangoClient
 from .service import RecorderService
 from .users import (
@@ -178,6 +180,40 @@ def _check_crmid(cfg: AppConfig, log: logging.Logger) -> int:
     return 0
 
 
+def _doctor(cfg: MangoConfig, args) -> int:
+    """One signed request to the MANGO API, with the whole answer."""
+
+    if not cfg.api_key or (not cfg.api_salt and not cfg.sign):
+        print(
+            "mango.api_key and mango.api_salt are required "
+            "(MANGO_API_KEY / MANGO_API_SALT in the environment or the .env file)",
+            file=sys.stderr,
+        )
+        return 2
+
+    payload = None
+    if args.payload:
+        try:
+            payload = json.loads(args.payload)
+        except ValueError as exc:
+            print(f"--payload is not valid JSON: {exc}", file=sys.stderr)
+            return 2
+
+    endpoint = "recognition" if args.wav else "users"
+    lines, status = doctor(
+        cfg,
+        endpoint=endpoint,
+        payload=payload,
+        wav_path=args.wav,
+        timeout=args.timeout,
+        tls_max=args.tls_max,
+        wait=args.wait,
+        send=not args.no_request,
+    )
+    print("\n".join(lines))
+    return status
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         prog="mango-recorder",
@@ -212,7 +248,53 @@ def main(argv=None) -> int:
         action="store_true",
         help="check the crmid column of the detection table against the MANGO ids",
     )
+    parser.add_argument(
+        "--doctor",
+        action="store_true",
+        help="diagnose the MANGO API: one signed request, the whole answer",
+    )
+    parser.add_argument(
+        "--wav",
+        metavar="FILE",
+        help="with --doctor: test the upload endpoint with this WAV",
+    )
+    parser.add_argument(
+        "--payload",
+        metavar="JSON",
+        help="with --doctor: the body of the request (the default is the staff list)",
+    )
+    parser.add_argument(
+        "--wait",
+        type=int,
+        default=0,
+        metavar="SECONDS",
+        help="with --doctor: wait before the request (to get past the 401 block)",
+    )
+    parser.add_argument(
+        "--tls-max",
+        default="",
+        metavar="VERSION",
+        help="with --doctor: cap the TLS version (1.2)",
+    )
+    parser.add_argument(
+        "--timeout", type=int, default=20, help="with --doctor: timeout in seconds"
+    )
+    parser.add_argument(
+        "--no-request",
+        action="store_true",
+        help="with --doctor: only the local checks, no request",
+    )
     args = parser.parse_args(argv)
+
+    if args.doctor:
+        # The diagnosis only needs the MANGO settings: the other sections
+        # may wait for variables that are not set.
+        try:
+            mango_cfg = mango_config_from_file(args.config, args.env_file)
+        except ConfigError as exc:
+            print(f"configuration error: {exc}", file=sys.stderr)
+            return 2
+        return _doctor(mango_cfg, args)
 
     try:
         cfg = AppConfig.from_yaml(args.config, args.env_file)
@@ -229,6 +311,9 @@ def main(argv=None) -> int:
 
     if args.users or args.user:
         return _print_users(cfg, log, args.user)
+
+    if args.doctor:
+        return _doctor(cfg, args)
 
     if args.check_crmid:
         return _check_crmid(cfg, log)

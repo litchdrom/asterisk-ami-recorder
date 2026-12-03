@@ -31,13 +31,17 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import os
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from mango_recorder.config import AppConfig, ConfigError, MangoConfig
+from mango_recorder.config import (
+    AppConfig,
+    ConfigError,
+    MangoConfig,
+    mango_config_from_env,
+)
 from mango_recorder.detection import DetectionTable
 from mango_recorder.env import apply_env_file, find_env_file
 from mango_recorder.mango_api import MangoApiError, MangoClient
@@ -51,22 +55,6 @@ from mango_recorder.users import (
 )
 
 LOG = logging.getLogger("mango_users")
-
-
-def mango_config_from_env() -> MangoConfig:
-    """A MANGO configuration from the environment only."""
-
-    cfg = MangoConfig(
-        api_key=os.environ.get("MANGO_API_KEY", ""),
-        api_salt=os.environ.get("MANGO_API_SALT", ""),
-    )
-    base = os.environ.get("MANGO_BASE_URL", "").rstrip("/")
-    if base:
-        cfg.url = f"{base}/offline_record/recognize"
-    users_url = os.environ.get("MANGO_USERS_URL", "")
-    if users_url:
-        cfg.users_url = users_url
-    return cfg
 
 
 def check_crmid(app_cfg: AppConfig, mango_cfg: MangoConfig) -> int:

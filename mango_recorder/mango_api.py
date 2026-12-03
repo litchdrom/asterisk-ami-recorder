@@ -23,7 +23,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import requests
 
@@ -45,7 +45,58 @@ RESULT_MESSAGES: Dict[int, str] = {
 
 
 class MangoApiError(RuntimeError):
-    """The MANGO API refused the request."""
+    """The MANGO API refused the request.
+
+    The body of the answer is kept, because that is where the real reason
+    is: MANGO answers a wrong request with a 3xxx code inside the JSON
+    (`3100`, `3103`, `3104`, ...), and the HTTP code alone says almost
+    nothing.  HTTP 401 is the authorisation layer and has its own meaning
+    (wrong key / wrong salt / wrong signature / a source IP that is not
+    allowed / the quota of invalid requests is exceeded).
+    """
+
+    def __init__(
+        self,
+        message: str,
+        status: Optional[int] = None,
+        body: str = "",
+        code: Optional[int] = None,
+    ) -> None:
+        super().__init__(message)
+        self.status = status
+        self.body = body
+        self.code = code
+
+
+def _body_text(response: "requests.Response", limit: int = 500) -> str:
+    """The body of the answer as one readable line."""
+
+    try:
+        text = response.text or ""
+    except Exception:  # pragma: no cover - defensive
+        text = ""
+    text = " ".join(text.split())
+    if len(text) > limit:
+        text = text[:limit] + "..."
+    return text
+
+
+def _server_detail(body: Dict[str, Any]) -> str:
+    """What the server said about the request, in one line."""
+
+    bits: List[str] = []
+    fields = body.get("fields")
+    if isinstance(fields, dict) and fields:
+        bits.append(
+            ", ".join(f"{key}={value}" for key, value in sorted(fields.items()))
+        )
+    for key in ("message", "description", "name", "error"):
+        value = body.get(key)
+        if isinstance(value, str) and value.strip():
+            bits.append(value.strip())
+    if not bits:
+        return ""
+    return " - " + "; ".join(bits)
 
 
 
@@ -90,6 +141,8 @@ class UploadResult:
     http_status: int = 0
     error: Optional[str] = None
     raw: Dict[str, Any] = field(default_factory=dict)
+    # The body of the answer, so the reason is never lost.
+    body: str = ""
 
 
 class MangoClient:
@@ -113,6 +166,10 @@ class MangoClient:
         self.cfg = cfg
         self.log = log
         self.session = requests.Session()
+        # MANGO allows one invalid request per two minutes.  The second one
+        # inside that window is answered with HTTP 401 and every further
+        # request is rejected for two minutes.
+        self._blocked_until = 0.0
 
     @staticmethod
     def serialize(payload: Dict[str, Any]) -> str:
@@ -128,6 +185,35 @@ class MangoClient:
             return self.cfg.sign
         raw = f"{self.cfg.api_key}{json_body}{self.cfg.api_salt}".encode("utf-8")
         return hashlib.sha256(raw).hexdigest()
+
+    # ---------------------------------------------------------- the 401 block
+
+    def is_blocked(self) -> bool:
+        """True while MANGO refuses every request of this client."""
+
+        return time.monotonic() < self._blocked_until
+
+    def blocked_seconds(self) -> int:
+        """How many seconds the block still lasts."""
+
+        return max(0, int(self._blocked_until - time.monotonic() + 0.999))
+
+    def note_unauthorized(self) -> None:
+        """Remember the HTTP 401 and wait instead of making it worse.
+
+        A 401 is not always a wrong credential: MANGO blocks the client for
+        two minutes when the quota of invalid requests is exceeded.  Sending
+        more requests during the block keeps the block alive.
+        """
+
+        self._blocked_until = time.monotonic() + max(
+            0, self.cfg.unauthorized_block_seconds
+        )
+        self.log.warning(
+            "MANGO answered HTTP 401 - this client waits %d s before the next "
+            "request (too many invalid requests extend the block)",
+            self.cfg.unauthorized_block_seconds,
+        )
 
     @property
     def users_url(self) -> str:
@@ -152,6 +238,12 @@ class MangoClient:
         the bytes that are sent and the signature always matches.
         """
 
+        if self.is_blocked():
+            raise MangoApiError(
+                f"MANGO is blocking this client for another {self.blocked_seconds()} s"
+                " (the quota of invalid requests was exceeded)"
+            )
+
         json_body = self.serialize(payload)
         data = {
             "vpbx_api_key": self.cfg.api_key,
@@ -167,6 +259,8 @@ class MangoClient:
             )
         except requests.RequestException as exc:
             raise MangoApiError(f"transport error: {exc}") from exc
+        if response.status_code == 401:
+            self.note_unauthorized()
         return self._json_body(response, url)
 
     def _json_body(self, response: "requests.Response", url: str) -> Dict[str, Any]:
@@ -185,10 +279,19 @@ class MangoClient:
 
         if not response.ok:
             reason = RESULT_MESSAGES.get(code, f"HTTP {response.status_code}")
-            raise MangoApiError(f"{reason} ({url})")
+            raise MangoApiError(
+                f"{reason} ({url}){_server_detail(body)}",
+                status=response.status_code,
+                body=_body_text(response),
+                code=code,
+            )
         if code is not None and code != 1000:
             raise MangoApiError(
-                f"{RESULT_MESSAGES.get(code, f'unexpected result {raw_code!r}')} ({url})"
+                f"{RESULT_MESSAGES.get(code, f'unexpected result {raw_code!r}')}"
+                f" ({url}){_server_detail(body)}",
+                status=response.status_code,
+                body=_body_text(response),
+                code=code,
             )
         return body
 
@@ -206,6 +309,16 @@ class MangoClient:
         """
 
         wav_path = Path(wav_path)
+        if self.is_blocked():
+            return UploadResult(
+                ok=False,
+                http_status=401,
+                error=(
+                    f"MANGO is blocking this client for another "
+                    f"{self.blocked_seconds()} s (the quota of invalid requests "
+                    "was exceeded)"
+                ),
+            )
         if json_body is None:
             if payload is None:
                 if meta is None:
@@ -240,6 +353,8 @@ class MangoClient:
                 )
                 time.sleep(min(2**attempt, 10))
                 continue
+            if response.status_code == 401:
+                self.note_unauthorized()
             return self._parse(response)
 
         return UploadResult(
@@ -274,11 +389,9 @@ class MangoClient:
         error: Optional[str] = None
         if not ok:
             error = RESULT_MESSAGES.get(code, f"unexpected result {raw_code!r}")
-            fields = body.get("fields")
-            if isinstance(fields, dict):
-                error += ": " + ", ".join(
-                    f"{key}={value}" for key, value in sorted(fields.items())
-                )
+            detail = _server_detail(body)
+            if detail:
+                error += detail
             if not response.ok:
                 error = f"HTTP {response.status_code}: {error}"
 
@@ -295,4 +408,5 @@ class MangoClient:
             http_status=response.status_code,
             error=error,
             raw=body,
+            body=_body_text(response),
         )

@@ -1746,6 +1746,156 @@ def test_transfer_makes_two_legs() -> None:
     print("ok  transfer makes two legs")
 
 
+def test_error_keeps_the_body() -> None:
+    """The body of the answer is the real reason - it must not be swallowed."""
+
+    from mango_recorder.mango_api import MangoApiError, MangoClient
+
+    class FakeResponse:
+        status_code = 401
+        ok = False
+        text = (
+            '{"name":"Unauthorized","message":"You are requesting with an '
+            'invalid credential.","code":0,"status":401}'
+        )
+
+        def json(self):
+            return json.loads(self.text)
+
+    cfg = _config(Path("."))
+    client = MangoClient(cfg.mango, LOG)
+    try:
+        client._json_body(FakeResponse(), "https://app.mango-office.ru/vpbx/x")
+    except MangoApiError as exc:
+        assert "HTTP 401" in str(exc), str(exc)
+        assert "invalid credential" in str(exc), str(exc)
+        assert exc.status == 401
+        assert "invalid credential" in exc.body
+    else:
+        raise AssertionError("a 401 must raise MangoApiError")
+
+
+def test_error_keeps_the_fields() -> None:
+    """A 3xxx answer names the parameter that is wrong - keep it."""
+
+    from mango_recorder.mango_api import MangoApiError, MangoClient
+
+    class FakeResponse:
+        status_code = 200
+        ok = True
+        text = '{"result":3100,"fields":{"member_channel":3104,"file":3104}}'
+
+        def json(self):
+            return json.loads(self.text)
+
+    cfg = _config(Path("."))
+    client = MangoClient(cfg.mango, LOG)
+    try:
+        client._json_body(FakeResponse(), "https://app.mango-office.ru/vpbx/x")
+    except MangoApiError as exc:
+        assert "member_channel=3104" in str(exc), str(exc)
+        assert "file=3104" in str(exc), str(exc)
+        assert exc.code == 3100
+    else:
+        raise AssertionError("a 3100 must raise MangoApiError")
+
+
+def test_unauthorized_blocks_the_client() -> None:
+    """After a 401 the client waits instead of making the block last longer."""
+
+    from mango_recorder.mango_api import MangoClient
+
+    class FakeResponse:
+        status_code = 401
+        ok = False
+        text = '{"name":"Unauthorized","message":"invalid credential"}'
+
+        def json(self):
+            return json.loads(self.text)
+
+    class FakeSession:
+        def __init__(self):
+            self.calls = 0
+
+        def post(self, *args, **kwargs):
+            self.calls += 1
+            return FakeResponse()
+
+    cfg = _config(Path("."))
+    cfg.mango.unauthorized_block_seconds = 120
+    client = MangoClient(cfg.mango, LOG)
+    session = FakeSession()
+    client.session = session  # type: ignore[assignment]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        wav = Path(tmp) / "call.wav"
+        wav.write_bytes(b"RIFF0000WAVEfmt ")
+
+        result = client.upload(wav, payload={"user_id": 11})
+        assert result.ok is False
+        assert result.http_status == 401
+        assert "invalid credential" in (result.error or ""), result.error
+        assert client.is_blocked() is True
+        assert 0 < client.blocked_seconds() <= 120
+
+        # the second attempt does not reach the API at all
+        again = client.upload(wav, payload={"user_id": 11})
+        assert session.calls == 1, session.calls
+        assert "blocking" in (again.error or ""), again.error
+    print("ok  the 401 blocks the client")
+
+
+def test_verdicts() -> None:
+    """The doctor tells the three reasons of a 401 apart."""
+
+    from mango_recorder import diagnose
+
+    unauthorized = diagnose.Probe(
+        url="https://app.mango-office.ru/vpbx/config/users/request",
+        status=401,
+        reason="Unauthorized",
+        body=(
+            '{"name":"Unauthorized","message":"You are requesting with an '
+            'invalid credential.","code":0,"status":401}'
+        ),
+        local_ip="203.0.113.7",
+    )
+    verdict = diagnose.classify(unauthorized)
+    assert verdict.code == "unauthorized", verdict.code
+    steps = " ".join(verdict.steps)
+    assert "203.0.113.7" in steps, steps
+    assert "2 minutes" in steps, steps
+
+    invalid = diagnose.Probe(
+        status=200,
+        reason="OK",
+        body='{"result":3100,"fields":{"member_channel":3104}}',
+    )
+    verdict = diagnose.classify(invalid)
+    assert verdict.code == "invalid_request", verdict.code
+    assert "member_channel=3104" in " ".join(verdict.details), verdict.details
+
+    connector = diagnose.Probe(status=200, reason="OK", body='{"result":5201}')
+    assert diagnose.classify(connector).code == "connector"
+
+    good = diagnose.Probe(status=200, reason="OK", body='{"result":1000}')
+    assert diagnose.classify(good).code == "ok"
+
+    broken = diagnose.Probe(status=0, error="ConnectionRefusedError: refused")
+    assert diagnose.classify(broken).code == "transport"
+
+
+def test_fingerprint_hides_the_secret() -> None:
+    """The doctor prints the secrets only as a hash."""
+
+    from mango_recorder import diagnose
+
+    text = diagnose.fingerprint("s3cr3t-value")
+    assert "s3cr3t" not in text, text
+    assert "sha256:" in text, text
+    assert diagnose.fingerprint("") == "(empty)"
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     test_raw_to_wav()
@@ -1775,6 +1925,11 @@ def main() -> int:
     test_calls_table_schema()
     test_service_flow()
     test_service_flow_interleave()
+    test_error_keeps_the_body()
+    test_error_keeps_the_fields()
+    test_unauthorized_blocks_the_client()
+    test_verdicts()
+    test_fingerprint_hides_the_secret()
     print("\nall smoke tests passed")
     return 0
 

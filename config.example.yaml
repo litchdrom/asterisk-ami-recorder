@@ -124,6 +124,11 @@ mango:
   timeout: 120
   retries: 2
   verify_tls: true
+  # MANGO allows one invalid request per two minutes; the second one inside that
+  # window is answered with HTTP 401 and every further request is rejected for
+  # two minutes.  After a 401 the recorder waits this long instead of making
+  # the block last longer.
+  unauthorized_block_seconds: 120
 
 calls:
   enabled: true
