@@ -1943,6 +1943,41 @@ def test_doctor_reads_the_env_file() -> None:
     print("ok  doctor reads the env file")
 
 
+def test_ami_command_list() -> None:
+    """Asterisk sends ListCommands as one comma separated header."""
+
+    from mango_recorder.service import ami_command_names, mixmonitor_problem
+
+    response = Message(
+        {
+            "Response": "Success",
+            "CommandList": "ListCommands,Originate,MixMonitor,StopMixMonitor,Status",
+        }
+    )
+    names = ami_command_names(response)
+    assert "mixmonitor" in names, names
+    assert "stopmixmonitor" in names, names
+    assert mixmonitor_problem(response) == ""
+
+    # an older Asterisk: the action does not exist yet
+    old = Message(
+        {
+            "Response": "Success",
+            "CommandList": "ListCommands,Originate,Status,ShowChannel",
+        }
+    )
+    problem = mixmonitor_problem(old)
+    assert "MixMonitor" in problem, problem
+    assert "manager show command MixMonitor" in problem, problem
+
+    # no command list at all: the AMI user may not run ListCommands
+    denied = Message({"Response": "Error", "Message": "Permission denied"})
+    problem = mixmonitor_problem(denied)
+    assert "Permission denied" in problem, problem
+    assert "not allowed" in problem, problem
+    print("ok  the AMI command list is parsed")
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     test_raw_to_wav()
@@ -1978,6 +2013,7 @@ def main() -> int:
     test_verdicts()
     test_fingerprint_hides_the_secret()
     test_doctor_reads_the_env_file()
+    test_ami_command_list()
     print("\nall smoke tests passed")
     return 0
 

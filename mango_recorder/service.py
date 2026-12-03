@@ -25,7 +25,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from panoramisk import Manager
 
@@ -78,6 +78,56 @@ def _header_any(message, *keys: str) -> str:
         if value:
             return value
     return ""
+
+
+def ami_command_names(response) -> Set[str]:
+    """The names of the AMI actions this Asterisk knows.
+
+    Asterisk answers ListCommands with **one comma separated header**
+    (``CommandList: ListCommands,Originate,...``) and Panoramisk keeps the
+    value as it is, so the header has to be split - otherwise "MixMonitor"
+    is never found in the list.
+    """
+
+    raw = response.get("CommandList") or ""
+    if isinstance(raw, (list, tuple)):
+        parts: List[str] = []
+        for entry in raw:
+            parts.extend(str(entry).split(","))
+    else:
+        parts = str(raw).split(",")
+    return {part.strip().lower() for part in parts if part.strip()}
+
+
+def mixmonitor_problem(response) -> str:
+    """Why the MixMonitor action cannot be used (empty string: it can).
+
+    Two very different reasons are told apart:
+
+    * Asterisk did not answer with a command list at all - the AMI user is
+      not allowed to run ListCommands
+    * the list is there and MixMonitor is missing - this Asterisk is older
+      than 11.0.0, the action did not exist yet
+    """
+
+    names = ami_command_names(response)
+    if "mixmonitor" in names:
+        return ""
+    if not names:
+        message = (
+            response.get("Message")
+            or response.get("Response")
+            or "no answer at all"
+        )
+        return (
+            f"Asterisk did not answer ListCommands with a command list "
+            f"({message}) - the AMI user is probably not allowed to run it"
+        )
+    return (
+        f"this Asterisk does not expose the MixMonitor AMI action "
+        f"({len(names)} actions are available) - Asterisk 11.0.0 or newer is "
+        f'required; check it with: asterisk -rx "manager show command MixMonitor"'
+    )
 
 
 @dataclass
@@ -236,17 +286,11 @@ class RecorderService:
         except Exception as exc:
             self.log.warning("ListCommands failed: %s", exc)
             return
-        commands = response.get("CommandList") or []
-        if isinstance(commands, str):
-            commands = [commands]
-        names = {str(command).strip().lower() for command in commands}
-        if "mixmonitor" in names:
+        problem = mixmonitor_problem(response)
+        if not problem:
             self.log.info("AMI MixMonitor action is available")
         else:
-            self.log.warning(
-                "this Asterisk does not expose the MixMonitor AMI action - "
-                "recording will not work (Asterisk 11.0.0 or newer is required)"
-            )
+            self.log.warning("%s - recording will not work", problem)
 
     async def _drain(self) -> None:
         """Finalize the calls that are still open when the service stops."""

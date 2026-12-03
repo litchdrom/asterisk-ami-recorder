@@ -31,25 +31,38 @@ AMI Newchannel ──► channel matches asterisk.detectionm ──► call sess
 Check the AMI action first:
 
 ```console
+asterisk -rx "core show version"
 asterisk -rx "manager show command MixMonitor"
-asterisk -rx "ami show user mango"      # privileges / read
+asterisk -rx "ami show user mango"      # privileges / read / write
 ```
 
-`manager.conf`:
+`manager.conf` (Asterisk 12 and newer — `read` is for the events, `write`
+for the actions, `deny`/`permit` are the IP ACL):
 
 ```ini
 [mango]
 secret = <strong password>
-deny   = all
-allow  = system,all      ; the MixMonitor and StopMixMonitor actions need it
 read   = system,call,all ; the call events need the "call" privilege
+write  = system,all      ; MixMonitor and StopMixMonitor need "system"
+; deny   = 0.0.0.0/0.0.0.0
+; permit = 127.0.0.1/255.255.255.255
 ```
 
-The `read` line matters: `Newchannel`, `Dial`, `Bridge` and `Hangup` all
+Asterisk 11 and older still call the privileges `allow`/`deny`:
+
+```ini
+[mango]
+secret = <strong password>
+allow  = system,all
+read   = system,call,all
+```
+
+Both `read` lines matter: `Newchannel`, `Dial`, `Bridge` and `Hangup` all
 carry `Privilege: call,all`, and Asterisk only delivers an event when the
 user may read **every** privilege it lists. With `read = system,all` the
 `call` privilege is missing and **no call event arrives at all**. Use
-`read = system,call,all` (or simply `read = all`).
+`read = system,call,all` (or simply `read = all`).  `write` needs `system`
+for the `MixMonitor` and `StopMixMonitor` actions.
 
 The schema is in [`sql/create_tables.sql`](sql/create_tables.sql):
 

@@ -24,7 +24,7 @@ from .config import AppConfig, ConfigError, MangoConfig, mango_config_from_file
 from .detection import DetectionTable
 from .diagnose import doctor
 from .mango_api import MangoApiError, MangoClient
-from .service import RecorderService
+from .service import RecorderService, mixmonitor_problem
 from .users import (
     check_crmids,
     fetch_users,
@@ -103,17 +103,11 @@ async def _check_ami(cfg: AppConfig, log: logging.Logger) -> int:
         response = await asyncio.wait_for(
             manager.send_action({"Action": "ListCommands"}), timeout=15
         )
-        commands = response.get("CommandList") or []
-        if isinstance(commands, str):
-            commands = [commands]
-        names = {str(command).strip().lower() for command in commands}
-        if "mixmonitor" in names:
+        problem = mixmonitor_problem(response)
+        if not problem:
             log.info("AMI MixMonitor action is available")
         else:
-            log.error(
-                "this Asterisk does not expose the MixMonitor AMI action "
-                "(Asterisk 11.0.0 or newer is required)"
-            )
+            log.error("%s", problem)
             return 1
     except Exception as exc:
         log.error("ListCommands failed: %s", exc)
