@@ -190,6 +190,10 @@ class RecordingConfig:
     start_on: str = "answered"
     # Extra MixMonitor options, e.g. "b" (only while bridged) or "p" (beep).
     mixmonitor_options: str = ""
+    # Ask Asterisk for the id of our recorder ("i" option).  The id is
+    # needed to stop *our* recorder: a channel can carry more than one
+    # MixMonitor (the dialplan may run one of its own).
+    request_mixmonitor_id: bool = True
     # Track order of the produced stereo file:
     #   "rx_tx" -> track 1 = what the described channel hears, track 2 = what it says
     #   "tx_rx" -> the other way round

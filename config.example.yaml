@@ -105,6 +105,11 @@ recording:
   raw_sample_rate: 8000                            # only used by mode: interleave
   start_on: "answered"                             # answered | created
   mixmonitor_options: ""                           # extra options, e.g. "b" (only while bridged)
+  # Ask Asterisk for the id of our recorder ("i" option).  A channel can carry
+  # more than one MixMonitor (the dialplan may run one of its own), and only
+  # the id tells Asterisk which one to stop.  Turn it off for an Asterisk that
+  # does not know the "i" option.
+  request_mixmonitor_id: true
   stereo_order: "rx_tx"                            # rx_tx = track1 = heard, track2 = spoken
   keep_files: false                                # DEBUG: true keeps the wav + source files
   keep_failed_files: true                          # keep the wav when the upload failed (it is retried)

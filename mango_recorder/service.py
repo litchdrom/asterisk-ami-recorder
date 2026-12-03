@@ -45,6 +45,12 @@ from .mango_api import CallMeta, MangoClient, UploadResult
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9_-]")
 _MAX_SESSION_SECONDS = 4 * 3600
 
+# The channel variable that carries the id of our MixMonitor.  Asterisk
+# answers the MixMonitor action with that id, and StopMixMonitor needs it
+# to stop *our* recorder and not another one of the channel (the dialplan
+# may run a MixMonitor of its own).
+MIXMONITOR_ID_VAR = "MANGO_MIXMONITOR_ID"
+
 # The headers of an AMI answer that are no commands.
 _AMI_META_HEADERS = {
     "response",
@@ -258,6 +264,9 @@ class CallSession:
     stopped_at: Optional[datetime] = None
     hangup_cause: str = ""
     recording: bool = False
+    # The id of our MixMonitor (Asterisk generates it).  It is needed to
+    # stop our recorder and not another one of the channel.
+    mixmonitor_id: str = ""
     # The MixMonitor action is on its way to Asterisk.
     starting: bool = False
     files: Dict[str, str] = field(default_factory=dict)
@@ -736,14 +745,23 @@ class RecorderService:
         try:
             # The Channel is mandatory: without it Asterisk answers
             # "No channel specified" and the file is never flushed.  The
-            # MixMonitorID is the uniqueid of the channel and names the
-            # monitor on the versions that know it.
+            # MixMonitorID is the id of *our* recorder - Asterisk looks the
+            # monitor up with it and stops that one.  It must not be the
+            # uniqueid of the channel: Asterisk knows the monitor under
+            # its own id, and the stop would be answered with "Could not
+            # stop monitoring channel".
             action = {
                 "Action": "StopMixMonitor",
                 "Channel": session.channel,
             }
-            if session.uniqueid:
-                action["MixMonitorID"] = session.uniqueid
+            if session.mixmonitor_id:
+                action["MixMonitorID"] = session.mixmonitor_id
+            else:
+                self.log.warning(
+                    "the id of the recorder of %s is unknown, Asterisk stops "
+                    "the first MixMonitor of the channel",
+                    session.channel,
+                )
             response = await self._send_action(action)
             if getattr(response, "success", False):
                 self.log.info("recording stopped on %s", session.channel)
@@ -922,6 +940,10 @@ class RecorderService:
 
         if self.cfg.recording.mixmonitor_options:
             options.append(self.cfg.recording.mixmonitor_options)
+        if self.cfg.recording.request_mixmonitor_id:
+            # Asterisk stores the id of the recorder in this channel
+            # variable and answers the action with it.
+            options.append(f"i({MIXMONITOR_ID_VAR})")
         action["Options"] = ",".join(options)
 
         try:
@@ -945,11 +967,22 @@ class RecorderService:
         if getattr(response, "success", False):
             session.recording = True
             session.started_at = _utcnow()
+            # The id of our recorder.  Without it Asterisk would stop the
+            # first MixMonitor of the channel - that may be the one of the
+            # dialplan.
+            session.mixmonitor_id = _header(response, "MixMonitorID")
             self.log.info(
                 "recording started on %s -> %s",
                 session.channel,
                 ", ".join(session.files.values()),
             )
+            if not session.mixmonitor_id:
+                self.log.warning(
+                    "Asterisk did not answer with the id of the recorder on %s "
+                    "(the 'i' option is not supported?): the StopMixMonitor "
+                    "may stop another MixMonitor of the channel",
+                    session.channel,
+                )
         else:
             message = _header(response, "Message") or str(response)
             self.log.error("MixMonitor rejected for %s: %s", session.channel, message)
@@ -1123,25 +1156,65 @@ class RecorderService:
             )
         return result
 
+    @staticmethod
+    def _find_in_directory(directory: Path, name: str) -> Optional[Path]:
+        """The file in a directory, exactly or with an added extension."""
+
+        candidate = directory / name
+        if candidate.is_file():
+            return candidate
+        # Asterisk may add an extension: name.wav -> name.wav.wav
+        try:
+            matches = sorted(directory.glob(name + "*"))
+        except OSError:
+            return None
+        for match in matches:
+            if match.is_file():
+                return match
+        return None
+
     def _find_file(self, name: str) -> Optional[Path]:
         """Where the file of Asterisk really is."""
 
         if not name:
             return None
-        for directory in self._recording_dirs():
-            candidate = directory / name
-            if candidate.is_file():
-                return candidate
-            # Asterisk may add an extension: name.wav -> name.wav.wav
-            try:
-                matches = sorted(directory.glob(name + "*"))
-            except OSError:
-                matches = []
-            for match in matches:
-                if match.is_file():
-                    return match
+        directories = self._recording_dirs()
+        for directory in directories:
+            path = self._find_in_directory(directory, name)
+            if path is not None:
+                return path
+        # The dialplan may write its own recordings into a subdirectory of
+        # the monitored directory (MixMonitor(dan) creates .../monitor/dan).
+        for directory in directories:
+            path = self._find_in_subdirectories(directory, name)
+            if path is not None:
+                return path
         if self.cfg.recording.search_spool:
             return self._search_spool(name)
+        return None
+
+    @staticmethod
+    def _find_in_subdirectories(
+        directory: Path, name: str, depth: int = 2
+    ) -> Optional[Path]:
+        """Look for the file in the subdirectories of a directory."""
+
+        if depth <= 0 or not directory.is_dir():
+            return None
+        try:
+            children = sorted(item for item in directory.iterdir() if item.is_dir())
+        except OSError:
+            return None
+        for child in children:
+            candidate = child / name
+            if candidate.is_file():
+                return candidate
+            for match in sorted(child.glob(name + "*")):
+                if match.is_file():
+                    return match
+            found = RecorderService._find_in_subdirectories(child, name, depth - 1)
+            if found is not None:
+                return found
         return None
 
     def _search_spool(self, name: str) -> Optional[Path]:

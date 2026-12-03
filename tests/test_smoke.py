@@ -67,6 +67,16 @@ class FakeManager:
 
     async def send_action(self, action):
         self.actions.append(dict(action))
+        if action.get("Action") == "MixMonitor":
+            # Asterisk answers with the id of the recorder when the "i"
+            # option is used
+            return Message(
+                {
+                    "Response": "Success",
+                    "Message": "Started monitoring",
+                    "MixMonitorID": "0x55f1a2b3c4d5",
+                }
+            )
         return Message({"Response": "Success", "Message": "Started"})
 
 
@@ -362,7 +372,8 @@ def test_service_flow_interleave() -> None:
             action = service.manager.actions[0]
             assert action["Action"] == "MixMonitor"
             assert action["File"].endswith(".raw"), action
-            assert action["Options"] == "D", action
+            # the "i" option: Asterisk answers with the id of the recorder
+            assert action["Options"] == "D,i(MANGO_MIXMONITOR_ID)", action
 
             raw_name = action["File"]
             (directory / raw_name).write_bytes(
@@ -1698,7 +1709,9 @@ def test_transfer_makes_two_legs() -> None:
             # MixMonitor, StopMixMonitor, MixMonitor
             assert len(service.manager.actions) == 3, service.manager.actions
             assert service.manager.actions[1]["Action"] == "StopMixMonitor"
-            assert service.manager.actions[1]["MixMonitorID"] == "1699999999.7"
+            # the id of our recorder, not the uniqueid of the channel:
+            # Asterisk knows the monitor under its own id
+            assert service.manager.actions[1]["MixMonitorID"] == "0x55f1a2b3c4d5"
             assert service.manager.actions[2]["Action"] == "MixMonitor"
             assert "_2-rx.wav" in service.manager.actions[2]["Options"]
             write_files(service.manager.actions[2])
@@ -2466,6 +2479,131 @@ def test_the_monitored_directory_is_read_from_asterisk_conf() -> None:
     print("ok  the monitored directory is read from asterisk.conf")
 
 
+def test_the_recorder_is_stopped_by_its_own_id() -> None:
+    """The channel may carry more than one MixMonitor.
+
+    The dialplan can run a MixMonitor of its own (the files then land in
+    a subdirectory of the monitored directory).  Asterisk knows every
+    recorder under its own id, so the recorder asks for that id and stops
+    exactly its own recorder.
+    """
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _config(Path(tmp))
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [DetectionRow(channel="SIP/1010", crmid=11)]
+
+            async def event(**headers):
+                await service.on_event(service.manager, Message(headers))
+
+            await event(
+                Event="Newchannel",
+                Channel="SIP/1010-00000001",
+                CallerIDNum="1010",
+                Uniqueid="1699999999.7",
+            )
+            await event(
+                Event="Newstate",
+                Channel="SIP/1010-00000001",
+                ChannelState="4",
+            )
+
+            start = service.manager.actions[0]
+            assert start["Action"] == "MixMonitor", start
+            assert "i(MANGO_MIXMONITOR_ID)" in start["Options"], start
+
+            await event(
+                Event="SoftHangupRequest",
+                Channel="SIP/1010-00000001",
+                Cause="16",
+            )
+
+            stop = service.manager.actions[1]
+            assert stop["Action"] == "StopMixMonitor", stop
+            # the id of the recorder, not the uniqueid of the channel
+            assert stop["MixMonitorID"] == "0x55f1a2b3c4d5", stop
+            assert stop["MixMonitorID"] != "1699999999.7", stop
+
+    asyncio.run(scenario())
+    print("ok  the recorder is stopped by its own id")
+
+
+def test_the_files_are_found_in_a_subdirectory() -> None:
+    """The dialplan writes its recordings into a subdirectory (dan)."""
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            monitor = root / "monitor"
+            recorder = root / "recorder"
+            (monitor / "dan").mkdir(parents=True)
+            recorder.mkdir()
+
+            cfg = _config(recorder)
+            cfg.recording.search_spool = False
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [DetectionRow(channel="SIP/1010", crmid=11)]
+            service.monitored_dir = str(monitor)
+
+            uploads = []
+
+            def fake_upload(path, meta=None, payload=None, json_body=None):
+                uploads.append(Path(path))
+                return UploadResult(ok=True, result_code=1000, request_id=1)
+
+            service.mango.upload = fake_upload  # type: ignore[assignment]
+
+            async def event(**headers):
+                await service.on_event(service.manager, Message(headers))
+
+            await event(
+                Event="Newchannel",
+                Channel="SIP/1010-00000001",
+                CallerIDNum="1010",
+                Uniqueid="1699999999.7",
+            )
+            await event(
+                Event="Newstate",
+                Channel="SIP/1010-00000001",
+                ChannelState="4",
+            )
+
+            action = service.manager.actions[-1]
+            names = [
+                part.split("(", 1)[1].rstrip(")")
+                for part in action["Options"].split(",")
+                if part.startswith(("r(", "t("))
+            ]
+
+            def write_mono(path: Path, values) -> None:
+                with wave.open(str(path), "wb") as handle:
+                    handle.setnchannels(1)
+                    handle.setsampwidth(2)
+                    handle.setframerate(8000)
+                    handle.writeframes(
+                        b"".join(struct.pack("<h", value) for value in values)
+                    )
+
+            write_mono(monitor / "dan" / names[0], [1, 2, 3, 4])
+            write_mono(monitor / "dan" / names[1], [10, 20, 30, 40])
+
+            await event(
+                Event="Hangup",
+                Channel="SIP/1010-00000001",
+                Cause="16",
+            )
+            if service._tasks:
+                await asyncio.gather(*list(service._tasks), return_exceptions=True)
+
+            assert len(uploads) == 1, uploads
+
+    asyncio.run(scenario())
+    print("ok  the files are found in a subdirectory")
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     test_raw_to_wav()
@@ -2508,7 +2646,9 @@ def main() -> int:
     test_unknown_is_not_a_number()
     test_the_recorder_is_stopped_while_the_channel_lives()
     test_the_recorder_is_stopped_when_the_far_end_hangs_up()
+    test_the_recorder_is_stopped_by_its_own_id()
     test_the_files_are_found_in_the_monitored_directory()
+    test_the_files_are_found_in_a_subdirectory()
     test_the_monitored_directory_is_read_from_asterisk_conf()
     print("\nall smoke tests passed")
     return 0

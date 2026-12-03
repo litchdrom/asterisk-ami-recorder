@@ -186,6 +186,7 @@ chmod 750 /var/spool/asterisk/monitor
 | `recording.mode` | `split` (r/t files → stereo WAV) or `interleave` (`.raw` with `D` → stereo WAV) |
 | `recording.start_on` | `answered` (default) or `created` |
 | `recording.split_on_transfer` | `true` = every leg of a transferred call is recorded on its own |
+| `recording.request_mixmonitor_id` | `true` = ask Asterisk for the id of the recorder, so that only our MixMonitor is stopped |
 | `recording.stereo_order` | `rx_tx` → track 1 = what the described channel **hears**, track 2 = what it **says** |
 | `recording.keep_files` | **debug switch**: `true` keeps the WAV and the source files |
 | `mango.id_field` | `user_id` (subscriber id) or `member_id` (deprecated) |
@@ -396,7 +397,9 @@ stand in that directory — the files are searched in this order:
 2. `recording.extra_directories`
 3. the monitored directory of the PBX, read from `recording.asterisk_conf`
 4. the `YYYY/MM/DD` subdirectories of the three directories above
-5. the whole spool of Asterisk (`recording.search_spool`), as the last resort
+5. the subdirectories of the monitored directory (the dialplan writes its own
+   recordings into one, e.g. `MixMonitor(dan)` → `…/monitor/dan/`)
+6. the whole spool of Asterisk (`recording.search_spool`), as the last resort
 
 A file is also found when Asterisk has added an extension to the name
 (`…-rx.wav` → `…-rx.wav.wav`). The directories are written to the log at
@@ -432,6 +435,23 @@ INFO  recording stopped on SIP/1010-00002074
 If the channel is already gone, Asterisk closes the recorder with the channel
 and writes the files itself; the log then says so, and the recorder waits for
 the files (`recording.wait_for_file_seconds`).
+
+### A channel can carry more than one MixMonitor
+
+A PBX that records its calls in the dialplan runs a **MixMonitor application**
+of its own — `MixMonitor(dan)` writes into `…/monitor/dan/`. That recorder is
+**additional**: the recorder of this service attaches its own MixMonitor to the
+channel and writes its own files next to the others.
+
+Every MixMonitor has its own id in Asterisk, and `StopMixMonitor` stops the one
+that is named. The recorder therefore asks for that id (`i(MANGO_MIXMONITOR_ID)`
+in the options of the action — Asterisk answers it in the `MixMonitorID`
+header) and stops **its own** recorder, never the one of the dialplan. Without
+the id, Asterisk would stop the *first* MixMonitor of the channel, which may be
+the one of the dialplan.
+
+`recording.request_mixmonitor_id: false` switches the id off, for an Asterisk
+that does not know the `i` option.
 
 ### Legs: a transfer is a new record
 
@@ -747,6 +767,7 @@ longer.
 | `recording files not ready` | Asterisk did not flush the file, or the service user cannot read the monitor directory — the log names every directory that was searched |
 | `the recording files of … are not there` | Asterisk writes into another directory than the one of the recorder: the log lists what every directory holds, see [Where the recordings are looked for](#where-the-recordings-are-looked-for) |
 | `StopMixMonitor rejected … No such channel` | the channel was already destroyed — the recorder stops it earlier now, at the hangup request; the files are flushed by Asterisk itself |
+| `StopMixMonitor rejected … Could not stop monitoring channel` | Asterisk does not know the id of our recorder: `recording.request_mixmonitor_id` must be `true` and the Asterisk version must know the `i` option |
 | `the channel … was already destroyed, Asterisk flushes the recording itself` | the same, only a note: the files are waited for |
 | `upload failed ... 3129` | a mono file was sent; check `recording.mode` and `mango.diarization` |
 | `upload failed ... 3300` | `crmid` is not a known MANGO user/member id — `--check-crmid` shows which rows are wrong |
