@@ -602,8 +602,8 @@ class RecorderService:
             if session.dial_direction is None:
                 session.dial_direction = direction
                 session.dial_direction_source = f"ami:dial:{sub_event or 'Begin'}"
-                session.from_number = caller or session.caller_id
-                session.to_number = connected or session.connected_line
+                session.from_number = _clean(caller) or session.caller_id
+                session.to_number = _clean(connected) or session.connected_line
                 self.log.info(
                     "dial role %s for %s (from=%s to=%s)",
                     direction,
@@ -1544,10 +1544,16 @@ class RecorderService:
         # is an internal extension, every other number (00607) is a network
         # leg.  The length is part of the range, so 007 is not 7.
         ranges = parse_number_ranges(self.cfg.detection.extension_number_ranges)
-        if ranges:
-            number = channel_number(origin)
-            if number is not None:
-                return not number_in_ranges(number, ranges)
+        number = channel_number(origin)
+        if ranges and number is not None:
+            return not number_in_ranges(number, ranges)
+
+        if number is None:
+            # A leg without a number - a named peer like "SIP/sev_porno" -
+            # can be neither: the same peer carries the calls in and out.
+            # The direction is then decided by the role of the described
+            # channel in the Dial event (it was called => IN).
+            return None
 
         return False
 
@@ -1718,6 +1724,10 @@ class RecorderService:
         terminal = self._terminal_connected(session)
         if terminal:
             to_number = terminal
+        if not to_number:
+            # nothing else is known: the number that was dialled to reach
+            # the described channel is its own number
+            to_number = channel_number(session.channel) or ""
 
         return from_number or session.caller_id or "", to_number or session.connected_line or ""
 

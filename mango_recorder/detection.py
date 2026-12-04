@@ -18,8 +18,10 @@ import pymysql
 
 from .config import AppConfig
 
-# Asterisk appends a numeric uniqueid to a channel name: "PJSIP/7001-00000001".
-_UNIQUE_SUFFIX = re.compile(r"-\d{6,}$")
+# Asterisk appends the id of the channel to its name: "SIP/1010-0000363c".
+# The id is a counter in **hex**, so it can end with a letter (a-f) - a
+# suffix of digits only would hide every channel whose id has one.
+_UNIQUE_SUFFIX = re.compile(r"-[0-9a-f]{8,}$", re.IGNORECASE)
 
 
 def base_channel(name: str) -> str:

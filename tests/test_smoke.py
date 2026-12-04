@@ -2759,6 +2759,99 @@ def test_the_options_of_mixmonitor_have_no_commas() -> None:
     print("ok  the options of mixmonitor have no commas")
 
 
+def test_a_channel_with_a_hex_id_is_detected() -> None:
+    """Asterisk names a channel "SIP/1010-0000363c" - the id is hex.
+
+    A suffix of digits only would hide every channel whose id ends with a
+    letter (a-f): about two of every five calls.
+    """
+
+    from mango_recorder.detection import base_channel, channel_number
+
+    assert base_channel("SIP/1010-0000363c") == "SIP/1010"
+    assert base_channel("SIP/sev_porno-0000363b") == "SIP/sev_porno"
+    assert base_channel("SIP/1010-00002080") == "SIP/1010"
+    assert base_channel("SIP/00607-00000009") == "SIP/00607"
+    assert base_channel("SIP/1010") == "SIP/1010"
+    assert base_channel("00607") == "00607"
+
+    assert channel_number("SIP/1010-0000363c") == "1010"
+    assert channel_number("SIP/00607-0000363c") == "00607"
+
+    cfg = _config(Path("."))
+    table = DetectionTable(cfg, LOG)
+    table.rows = [
+        DetectionRow(channel="00607", crmid=406797983, extension="307"),
+        DetectionRow(channel="1010", crmid=406797983, extension="307"),
+    ]
+    assert table.match("SIP/1010-0000363c") is not None
+    assert table.match("SIP/00607-0000363c") is not None
+    assert table.match("SIP/sev_porno-0000363b") is None
+    print("ok  a channel with a hex id is detected")
+
+
+def test_an_inbound_call_through_a_named_peer_is_in() -> None:
+    """A named peer (SIP/sev_porno) carries the calls in and out.
+
+    The peer that received the call from the network is the origin of the
+    extension, but it is not an internal extension: the direction is decided
+    by the role of the described channel in the Dial event - it was called,
+    so the call comes in.
+    """
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _config(Path(tmp))
+            cfg.detection.extension_number_ranges = ("101-599",)
+            cfg.detection.peer_number_ranges = ("00401-00999",)
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [
+                DetectionRow(channel="1010", crmid=406797983, extension="307")
+            ]
+
+            async def event(**headers):
+                await service.on_event(service.manager, Message(headers))
+
+            # the peer receives the call from the network
+            await event(
+                Event="Newchannel",
+                Channel="SIP/sev_porno-0000363b",
+                CallerIDNum="89110840162",
+                Context="sev_porno_in",
+                Uniqueid="1796400063.25626",
+            )
+            # the employee that is called
+            await event(
+                Event="Newchannel",
+                Channel="SIP/1010-0000363c",
+                CallerIDNum="78126007007",
+                Context="tech_unite",
+                Uniqueid="1796400063.25627",
+            )
+            # the peer dials into the extension
+            await event(
+                Event="DialBegin",
+                Source="SIP/sev_porno-0000363b",
+                Destination="SIP/1010-0000363c",
+                CallerIDNum="89110840162",
+                ConnectedLineNum="<unknown>",
+                DialStatus="<unknown>",
+            )
+
+            assert "SIP/1010-0000363c" in service.sessions, list(service.sessions)
+            session = service.sessions["SIP/1010-0000363c"]
+            direction, source = service._resolve_direction(session)
+            assert direction == "IN", (direction, source)
+
+            from_number, to_number = service._resolve_numbers(session)
+            assert from_number == "89110840162", from_number
+            assert to_number == "1010", to_number
+
+    asyncio.run(scenario())
+    print("ok  an inbound call through a named peer is IN")
+
+
 def test_the_session_survives_a_hangup_during_the_stop() -> None:
     """The Hangup event arrives while the recorder is being stopped.
 
@@ -3085,6 +3178,8 @@ def main() -> int:
     test_the_monitored_directory_is_read_from_asterisk_conf()
     test_the_session_survives_a_hangup_during_the_stop()
     test_the_options_of_mixmonitor_have_no_commas()
+    test_a_channel_with_a_hex_id_is_detected()
+    test_an_inbound_call_through_a_named_peer_is_in()
     test_the_stop_never_uses_an_empty_monitor_id()
     test_a_wav_file_is_only_read_when_asterisk_closed_it()
     test_the_calls_table_is_written_with_the_columns_it_has()

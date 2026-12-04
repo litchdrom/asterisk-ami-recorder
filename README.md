@@ -245,6 +245,12 @@ Three ways to write the channel, all of them work:
 | `SIP/sev*` | every channel that starts with `SIP/sev` (glob) |
 | `SIP/sev_porno-00002067` | exactly this channel (the uniqueid changes) |
 
+**The id behind the dash is hex.** Asterisk names a channel
+`SIP/1010-0000363c` — the id is a counter in hex, so it ends with a letter
+from time to time. Only a suffix of digits would hide every channel whose id
+has one (about two of every five calls); the recorder strips a suffix of
+hexadecimal characters, so `SIP/1010-0000363c` is the channel `SIP/1010`.
+
 The service logs the rows of the table at startup and every channel that
 matches no row (at DEBUG level), so a mismatch is visible in the log:
 
@@ -275,13 +281,20 @@ The direction is resolved in this order:
      call: its own `Dial` role would always say "IN".
    * `dial` — simple rule: the described channel is the `Dial` `Source` →
      **OUT**, it is the `Destination` → **IN**.
-3. **`detection.default_direction`** is used when nothing else is known; the
+3. **The `Dial` role of the described channel** decides when the origin leg
+   cannot be classified — a leg without a number, e.g. a named peer
+   `SIP/sev_porno`. The same peer carries the calls **in and out**, so it is
+   neither an internal extension nor a trunk: the described channel was
+   called → **IN**, it called → **OUT**.
+4. **`detection.default_direction`** is used when nothing else is known; the
    audit record then says `"direction_source": "default"`.
 
 `from` is the caller id of the origin leg, `to` is the connected line of the
 far end of the call (the last leg that does not dial onwards). With the setup
 above — employee 307 talking to the number 00607 — `from` is `307` and `to` is
-`00607`, the number as it was dialled on the trunk.
+`00607`, the number as it was dialled on the trunk. When nothing else is known,
+`to` is the number of the described channel (the number that was dialled to
+reach it).
 
 The audit record always shows how the answer was reached:
 
@@ -826,6 +839,7 @@ longer.
 | `this Asterisk does not expose the MixMonitor AMI action` | Asterisk < 11 or the AMI user lacks the privilege |
 | `MixMonitor rejected ... Permission denied` | the `MixMonitor` action needs the `system` or `all` privilege (`manager.conf`: `allow = system,all`) |
 | **the calls table stays empty** | run `--check`: it writes a row, reads it back and removes it again. The log says why it does not work (`INSERT command denied`, `Unknown column`, the table does not exist) — `--migrate-calls` adds the columns of an older table |
+| `channel SIP/1010-0000363c matches no row of the detection table` | the id behind the dash is **hex**: `SIP/1010-0000363c` is the channel `SIP/1010`. An older version of the recorder only stripped a suffix of digits and lost every channel whose id ended with a letter |
 | `the call … is NOT in the calls table` | the MySQL user cannot write into it, or `calls.enabled: false` — the error above says which of the two it is |
 | `recording files not ready` | Asterisk did not flush the file, or the service user cannot read the monitor directory — the log names every directory that was searched |
 | `the recording files of … are not there` | Asterisk writes into another directory than the one of the recorder: the log lists what every directory holds, see [Where the recordings are looked for](#where-the-recordings-are-looked-for) |
