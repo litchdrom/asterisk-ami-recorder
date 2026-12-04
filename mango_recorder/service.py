@@ -477,9 +477,13 @@ class RecorderService:
                 # The channel is still alive here: this is the last moment
                 # to stop the recorder, so that Asterisk writes the header
                 # of the WAV files.
-                await self._on_hangup_request(message)
+                await self._on_hangup_request(message, event)
             elif event == "Hangup":
                 await self._on_hangup(message)
+            elif event == "Cdr":
+                # The CDR of a finished call.  It is the last event of a
+                # call: it closes a leg whose Hangup event was lost.
+                await self._on_cdr(message)
         except Exception:
             self.log.exception("unhandled error while processing AMI event %s", event)
 
@@ -718,7 +722,8 @@ class RecorderService:
                 await self._stop_recording(session)
                 session.stopped_at = session.stopped_at or _utcnow()
                 leg = self._snapshot_leg(session)
-                self._spawn(self._finalize_leg(session, leg))
+                if self._claim_leg(session, leg):
+                    self._spawn(self._finalize_leg(session, leg))
                 # the next leg starts with a clean slate
                 session.leg = leg.index + 1
                 session.files = {}
@@ -741,7 +746,8 @@ class RecorderService:
             # flushes the files.
             await self._stop_recording(session)
             leg = self._snapshot_leg(session)
-            self._spawn(self._finalize_leg(session, leg))
+            if self._claim_leg(session, leg):
+                self._spawn(self._finalize_leg(session, leg))
             session.bridge_key = ""
 
     def _snapshot_leg(self, session: CallSession) -> CallLeg:
@@ -858,7 +864,7 @@ class RecorderService:
                 "StopMixMonitor failed on %s: %s", session.channel, exc
             )
 
-    async def _on_hangup_request(self, message) -> None:
+    async def _on_hangup_request(self, message, event: str = "HangupRequest") -> None:
         """The channel is about to hang up: stop the recorder now.
 
         ``HangupRequest`` and ``SoftHangupRequest`` are sent before the
@@ -870,17 +876,28 @@ class RecorderService:
         even earlier: when the peer hangs up, our channel is torn down in
         the same moment, and the recorder is stopped while the channel is
         still alive.
+
+        A ``HangupRequest`` means that the channel is really going away:
+        the leg of the call is over and its row is written **now**.  The
+        order in which Asterisk tears a call down must not decide whether
+        a call shows up in the calls table: the far end that hangs up and
+        the channel that is destroyed give the same result.
         """
 
+        final = event == "HangupRequest"
         channel = _header(message, "Channel")
         session = self.sessions.get(channel)
         if session is not None:
             if not session.recording:
+                if final:
+                    self._finish_leg(session)
                 return
             self.log.info(
                 "the channel %s hangs up, stopping the recorder", channel
             )
             await self._stop_recording(session)
+            if final:
+                self._finish_leg(session)
             return
 
         linkedid = _header(message, "Linkedid")
@@ -889,25 +906,26 @@ class RecorderService:
         # the session out of the dict.  Iterating over the dict itself
         # would end in "dictionary changed size during iteration".
         for candidate in list(self.sessions.values()):
-            if not candidate.recording:
-                continue
             if candidate.peer != channel and not (
                 linkedid and candidate.linkedid and candidate.linkedid == linkedid
             ):
                 continue
-            self.log.info(
-                "the far end %s hangs up, stopping the recorder of %s",
-                channel,
-                candidate.channel,
-            )
-            await self._stop_recording(candidate)
+            if candidate.recording:
+                self.log.info(
+                    "the far end %s hangs up, stopping the recorder of %s",
+                    channel,
+                    candidate.channel,
+                )
+                await self._stop_recording(candidate)
+            if final:
+                self._finish_leg(candidate)
 
     async def _on_hangup(self, message) -> None:
         channel = _header(message, "Channel")
         session = self.sessions.pop(channel, None)
         if session is None:
             return
-        session.stopped_at = _utcnow()
+        session.stopped_at = session.stopped_at or _utcnow()
         session.hangup_cause = _header(message, "Cause")
         self.log.info(
             "call on %s ended (cause %s)", channel, session.hangup_cause or "?"
@@ -916,7 +934,24 @@ class RecorderService:
         # is stopped anyway: on some Asterisk versions the channel still
         # exists when the Hangup event is sent.
         await self._stop_recording(session)
-        self._spawn(self._finalize(session))
+        self._finish_leg(session)
+
+    async def _on_cdr(self, message) -> None:
+        """The CDR of a finished call: the last event of a call.
+
+        It closes a leg whose Hangup event was lost - the AMI connection
+        dropped, the channel was destroyed in a way Asterisk does not
+        report.  Without it the call would stay open until the reaper
+        finds it, hours later.
+        """
+
+        channel = _header(message, "Channel")
+        session = self.sessions.get(channel)
+        if session is None:
+            return
+        self.log.info("the CDR of %s arrived, the call is over", channel)
+        await self._stop_recording(session)
+        self._finish_leg(session)
 
     # -------------------------------------------------------------- recording
 
@@ -1093,15 +1128,41 @@ class RecorderService:
 
     # -------------------------------------------------------------- finalize
 
-    async def _finalize(self, session: CallSession) -> None:
-        """The channel is gone: stop the recorder and finish the leg."""
+    def _claim_leg(self, session: CallSession, leg: CallLeg) -> bool:
+        """Take a leg for the finalization.
 
-        await self._stop_recording(session)
+        The leg is claimed **now**, not in the task that does the work: the
+        far end can hang up and the channel be destroyed in the same
+        moment, and both events would write a row for the same leg.
+        """
+
+        if leg.index in session.finalized_legs:
+            return False
+        session.finalized_legs.add(leg.index)
+        return True
+
+    def _finish_leg(self, session: CallSession) -> None:
+        """Close the current leg of a call: write its row and upload it.
+
+        It is called when the call is over - the channel hangs up, the far
+        end hangs up or the CDR of the call arrives.  The row of a call
+        must not depend on the order in which Asterisk tears the call down.
+        """
+
+        session.stopped_at = session.stopped_at or _utcnow()
         leg = self._snapshot_leg(session)
         if not leg.files and session.legs:
             # every leg is already closed - there is nothing left to do
             return
-        await self._finalize_leg(session, leg)
+        if not self._claim_leg(session, leg):
+            return
+        self._spawn(self._finalize_leg(session, leg))
+
+    async def _finalize(self, session: CallSession) -> None:
+        """The channel is gone: stop the recorder and finish the leg."""
+
+        await self._stop_recording(session)
+        self._finish_leg(session)
 
     async def _store_call(
         self,
@@ -1132,14 +1193,15 @@ class RecorderService:
     async def _finalize_leg(
         self, session: CallSession, leg: Optional[CallLeg] = None
     ) -> None:
-        """Finish the current leg: merge, upload, store and delete."""
+        """Finish the current leg: merge, upload, store and delete.
+
+        The leg is claimed by the caller (see ``_claim_leg``): two events
+        can close the same leg - the far end hangs up and the channel is
+        destroyed in the same moment - and only one of them may write the
+        row.
+        """
 
         leg = leg or self._snapshot_leg(session)
-        if leg.index in session.finalized_legs:
-            # The bridge ended and the channel hung up in the same moment -
-            # the leg is already on its way to MANGO.
-            return
-        session.finalized_legs.add(leg.index)
 
         wav_path: Optional[Path] = None
         result: Optional[UploadResult] = None
@@ -1148,27 +1210,34 @@ class RecorderService:
         try:
             # The direction is resolved first: an internal call is detected,
             # but it is never uploaded.
-            direction, source = self._resolve_direction(session)
+            try:
+                direction, source = self._resolve_direction(session)
+            except Exception as exc:
+                # A direction that cannot be resolved is a warning, not a
+                # lost call: the row of the call is written all the same.
+                self.log.exception(
+                    "cannot resolve the direction of %s", session.channel
+                )
+                session.errors.append(f"direction: {exc}")
+                direction = self.cfg.detection.default_direction.upper()
+                source = "default"
             session.direction = direction
             session.direction_source = source
+
+            meta = self._safe_meta(session, leg)
+            json_body = self._safe_payload(meta)
+
             if session.skip:
                 self.log.info(
                     "%s is skipped: %s", session.channel, session.skip_reason
                 )
                 session.errors.append(session.skip_reason)
-                meta = self._build_meta(session, leg)
                 await self._store_call(session, meta, "", "", leg, STATUS_SKIPPED)
                 return
 
             if not leg.files:
                 self.log.warning("no recording was started for %s", session.channel)
-                meta = self._build_meta(session, leg)
-                json_body = self.mango.serialize(
-                    meta.to_payload(self.cfg.mango.id_field)
-                )
-                call_id = await self._store_call(
-                    session, meta, json_body, "", leg
-                )
+                call_id = await self._store_call(session, meta, json_body, "", leg)
                 await asyncio.to_thread(
                     self.store.finish,
                     call_id,
@@ -1176,11 +1245,6 @@ class RecorderService:
                     "no recording was started",
                 )
                 return
-
-            meta = self._build_meta(session, leg)
-            # The exact JSON body is signed and sent, and stored unchanged, so
-            # that a retry sends byte for byte the same request.
-            json_body = self.mango.serialize(meta.to_payload(self.cfg.mango.id_field))
 
             # The call is stored before the recording is looked for: a call
             # that cannot be uploaded has to be visible in the table all the
@@ -1778,6 +1842,47 @@ class RecorderService:
             diarization=self.cfg.mango.diarization,
         )
 
+    def _safe_meta(
+        self, session: CallSession, leg: Optional[CallLeg] = None
+    ) -> CallMeta:
+        """The meta of a call, even when something in it goes wrong.
+
+        The meta carries the direction and the numbers of the call.  When
+        it cannot be built, a reduced one is used: the row of the call is
+        more important than the direction of the call.
+        """
+
+        try:
+            return self._build_meta(session, leg)
+        except Exception as exc:
+            self.log.exception("cannot build the meta of %s", session.channel)
+            session.errors.append(f"meta: {exc}")
+            started = leg.started_at if leg is not None else session.started_at
+            return CallMeta(
+                crmid=session.row.crmid,
+                member_id=getattr(session.row, "member_id", None),
+                direction=session.direction
+                or self.cfg.detection.default_direction.upper(),
+                from_number=session.from_number or session.caller_id,
+                to_number=session.to_number or session.connected_line,
+                created_utc=started or session.created_at,
+                member_channel=self._member_channel(),
+                diarization=self.cfg.mango.diarization,
+            )
+
+    def _safe_payload(self, meta: CallMeta) -> str:
+        """The JSON body of a call, even when it cannot be serialized.
+
+        The body is signed and sent, and stored unchanged, so that a retry
+        sends byte for byte the same request.
+        """
+
+        try:
+            return self.mango.serialize(meta.to_payload(self.cfg.mango.id_field))
+        except Exception as exc:
+            self.log.exception("cannot serialize the body of the call")
+            return ""
+
     def _cleanup(
         self,
         session: CallSession,
@@ -1875,7 +1980,12 @@ class RecorderService:
         return None
 
     def _update_local_peers(self) -> None:
-        for session in self.sessions.values():
+        # The dict is copied: every AMI event is handled in its own task,
+        # and the Newchannel handler adds its session to the dict while
+        # another task walks through it.  Iterating over the dict itself
+        # would end in "dictionary changed size during iteration" - and the
+        # call would never be detected.
+        for session in list(self.sessions.values()):
             if not session.peer:
                 peer = self._local_peer(session.channel)
                 if peer:

@@ -597,6 +597,18 @@ it off).
 is looked for. A call whose files cannot be found therefore does not vanish:
 the row stays with the status `failed` and the `error` column says why.
 
+**The row does not depend on the order of the teardown.** Asterisk tears a
+call down in two different ways, and the recorder writes the row in both:
+
+| what happens | what the recorder does |
+|---|---|
+| our channel hangs up | `HangupRequest` → the recorder is stopped and the row is written |
+| the callee hangs up | the far end sends `HangupRequest` → the recorder of our channel is stopped and the row is written |
+| the `Hangup` event is lost | the `Cdr` event of the call closes the leg |
+
+The leg is claimed once, at the moment the call ends, so that a leg that is
+closed by two events at the same time still gets exactly one row.
+
 **The table must be writable.** A row that cannot be written is a lost call,
 so the recorder says so in the log:
 

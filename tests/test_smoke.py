@@ -3128,6 +3128,338 @@ def test_the_calls_table_write_test() -> None:
     print("ok  the calls table write test")
 
 
+class TeardownManager(FakeManager):
+    """A manager whose answer takes a moment, like Asterisk.
+
+    Panoramisk handles every event in its own task: the Hangup event of the
+    channel is processed while the HangupRequest handler is still waiting
+    for the answer of Asterisk.  That is the order of a real teardown.
+    """
+
+    async def send_action(self, action):
+        self.actions.append(dict(action))
+        if action.get("Action") == "MixMonitor":
+            return Message(
+                {
+                    "Response": "Success",
+                    "Message": "Started monitoring",
+                    "MixMonitorID": "0x55f1a2b3c4d5",
+                }
+            )
+        await asyncio.sleep(0.005)
+        return Message({"Response": "Error", "Message": "No such channel"})
+
+
+class RowStore:
+    """Records the rows that are written into the calls table."""
+
+    def __init__(self) -> None:
+        self.rows: List[tuple] = []
+        self.finished: List[tuple] = []
+
+    def create(self, session, meta, json_body, wav_file, status="pending", leg=None):
+        self.rows.append(
+            (session.channel, wav_file, status, leg.index if leg else None)
+        )
+        return len(self.rows)
+
+    def finish(self, call_id, result=None, error=""):
+        self.finished.append((call_id, error))
+
+
+# The events of an outbound call: the extension 1010 calls the peer
+# SIP/sev_porno, the call is answered and both legs are bridged.
+OUTBOUND_CALL = [
+    dict(Event="Newchannel", Channel="SIP/1010-00002080", CallerIDNum="78126007007",
+         ConnectedLineNum="<unknown>", Uniqueid="1796327280.15258",
+         Linkedid="1796327280.15258", Context="tech_unite"),
+    dict(Event="Newstate", Channel="SIP/1010-00002080", ChannelState="4",
+         CallerIDNum="78126007007", ConnectedLineNum="<unknown>",
+         Uniqueid="1796327280.15258", Linkedid="1796327280.15258"),
+    dict(Event="Newchannel", Channel="SIP/sev_porno-00002081", CallerIDNum="<unknown>",
+         ConnectedLineNum="<unknown>", Uniqueid="1796327280.15259",
+         Linkedid="1796327280.15258", Context="sev_porno_in"),
+    dict(Event="DialBegin", Channel="SIP/1010-00002080",
+         DestChannel="SIP/sev_porno-00002081", CallerIDNum="8126007007",
+         ConnectedLineNum="89110840162", Uniqueid="1796327280.15259",
+         Linkedid="1796327280.15258"),
+    dict(Event="Newstate", Channel="SIP/sev_porno-00002081", ChannelState="6",
+         CallerIDNum="89110840162", ConnectedLineNum="8126007007",
+         Uniqueid="1796327280.15259", Linkedid="1796327280.15258"),
+    dict(Event="DialEnd", Channel="SIP/1010-00002080",
+         DestChannel="SIP/sev_porno-00002081", CallerIDNum="8126007007",
+         ConnectedLineNum="89110840162", Uniqueid="1796327280.15259",
+         Linkedid="1796327280.15258", DialStatus="ANSWER"),
+    dict(Event="Newstate", Channel="SIP/1010-00002080", ChannelState="6",
+         CallerIDNum="78126007007", ConnectedLineNum="<unknown>",
+         Uniqueid="1796327280.15258", Linkedid="1796327280.15258"),
+    dict(Event="BridgeCreate", Uniqueid="726f23ab-1fd5-498f-9338-02e94c2ce1ec",
+         BridgeUniqueid="726f23ab-1fd5-498f-9338-02e94c2ce1ec"),
+    dict(Event="BridgeEnter", Channel="SIP/sev_porno-00002081", ChannelState="6",
+         CallerIDNum="89110840162", ConnectedLineNum="8126007007",
+         Uniqueid="726f23ab-1fd5-498f-9338-02e94c2ce1ec",
+         Linkedid="1796327280.15258",
+         BridgeUniqueid="726f23ab-1fd5-498f-9338-02e94c2ce1ec"),
+    dict(Event="BridgeEnter", Channel="SIP/1010-00002080", ChannelState="6",
+         CallerIDNum="78126007007", ConnectedLineNum="<unknown>",
+         Uniqueid="726f23ab-1fd5-498f-9338-02e94c2ce1ec",
+         Linkedid="1796327280.15258",
+         BridgeUniqueid="726f23ab-1fd5-498f-9338-02e94c2ce1ec"),
+]
+
+# The teardown of the call: the callee hangs up first.
+CALLEE_HANGS_UP = [
+    dict(Event="HangupRequest", Channel="SIP/sev_porno-00002081", Cause="16",
+         CallerIDNum="89110840162", ConnectedLineNum="8126007007",
+         Uniqueid="1796327280.15259", Linkedid="1796327280.15258"),
+    dict(Event="BridgeLeave", Channel="SIP/sev_porno-00002081",
+         Uniqueid="726f23ab-1fd5-498f-9338-02e94c2ce1ec",
+         Linkedid="1796327280.15258",
+         BridgeUniqueid="726f23ab-1fd5-498f-9338-02e94c2ce1ec"),
+    dict(Event="Hangup", Channel="SIP/sev_porno-00002081", Cause="16",
+         Uniqueid="1796327280.15259", Linkedid="1796327280.15258"),
+    dict(Event="BridgeLeave", Channel="SIP/1010-00002080",
+         Uniqueid="726f23ab-1fd5-498f-9338-02e94c2ce1ec",
+         Linkedid="1796327280.15258",
+         BridgeUniqueid="726f23ab-1fd5-498f-9338-02e94c2ce1ec"),
+    dict(Event="BridgeDestroy", Uniqueid="726f23ab-1fd5-498f-9338-02e94c2ce1ec",
+         BridgeUniqueid="726f23ab-1fd5-498f-9338-02e94c2ce1ec"),
+    dict(Event="SoftHangupRequest", Channel="SIP/1010-00002080", Cause="16",
+         Uniqueid="1796327280.15258", Linkedid="1796327280.15258"),
+    dict(Event="Hangup", Channel="SIP/1010-00002080", Cause="16",
+         Uniqueid="1796327280.15258", Linkedid="1796327280.15258"),
+]
+
+# The teardown of the call: our channel (the caller) hangs up first.
+CALLER_HANGS_UP = [
+    dict(Event="HangupRequest", Channel="SIP/1010-00002080", Cause="16",
+         CallerIDNum="78126007007", ConnectedLineNum="<unknown>",
+         Uniqueid="1796327280.15258", Linkedid="1796327280.15258"),
+    dict(Event="BridgeLeave", Channel="SIP/1010-00002080",
+         Uniqueid="726f23ab-1fd5-498f-9338-02e94c2ce1ec",
+         Linkedid="1796327280.15258",
+         BridgeUniqueid="726f23ab-1fd5-498f-9338-02e94c2ce1ec"),
+    dict(Event="SoftHangupRequest", Channel="SIP/1010-00002080", Cause="16",
+         Uniqueid="1796327280.15258", Linkedid="1796327280.15258"),
+    dict(Event="Hangup", Channel="SIP/1010-00002080", Cause="16",
+         Uniqueid="1796327280.15258", Linkedid="1796327280.15258"),
+    dict(Event="BridgeLeave", Channel="SIP/sev_porno-00002081",
+         Uniqueid="726f23ab-1fd5-498f-9338-02e94c2ce1ec",
+         Linkedid="1796327280.15258",
+         BridgeUniqueid="726f23ab-1fd5-498f-9338-02e94c2ce1ec"),
+    dict(Event="BridgeDestroy", Uniqueid="726f23ab-1fd5-498f-9338-02e94c2ce1ec",
+         BridgeUniqueid="726f23ab-1fd5-498f-9338-02e94c2ce1ec"),
+    dict(Event="Hangup", Channel="SIP/sev_porno-00002081", Cause="16",
+         Uniqueid="1796327280.15259", Linkedid="1796327280.15258"),
+]
+
+
+async def _replay_outbound_call(teardown, directory: Path):
+    """Replay an outbound call and return the rows of the calls table.
+
+    Every event is handled in its own task, the way Panoramisk does it.
+    """
+
+    cfg = _config(directory)
+    service = RecorderService(cfg, LOG)
+    service.manager = TeardownManager()
+    service.table.rows = [DetectionRow(channel="1010", crmid=406797983, extension="307")]
+    store = RowStore()
+    service.store = store  # type: ignore[assignment]
+
+    async def event(**headers):
+        await service.on_event(service.manager, Message(headers))
+
+    for headers in OUTBOUND_CALL:
+        asyncio.ensure_future(event(**headers))
+    await asyncio.sleep(0.1)
+
+    for headers in teardown:
+        asyncio.ensure_future(event(**headers))
+        await asyncio.sleep(0.002)
+
+    await asyncio.sleep(0.1)
+    if service._tasks:
+        await asyncio.gather(*list(service._tasks), return_exceptions=True)
+    return store
+
+
+def test_the_call_is_stored_whatever_hangs_up_first() -> None:
+    """The row of a call does not depend on the order of the teardown.
+
+    When the callee hangs up, the far end is gone before our channel is
+    destroyed; when the caller hangs up, it is the other way round.  Both
+    calls have to show up in the calls table, with one row each.
+    """
+
+    for label, teardown in (
+        ("the callee hangs up", CALLEE_HANGS_UP),
+        ("the caller hangs up", CALLER_HANGS_UP),
+    ):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = asyncio.run(_replay_outbound_call(teardown, Path(tmp)))
+            assert len(store.rows) == 1, (label, store.rows)
+            channel, _wav, _status, leg = store.rows[0]
+            assert channel == "SIP/1010-00002080", (label, store.rows)
+            assert leg == 1, (label, store.rows)
+    print("ok  the call is stored whatever hangs up first")
+
+
+def test_the_far_end_hangup_writes_the_row_of_the_call() -> None:
+    """The callee hangs up and our channel is never destroyed.
+
+    The row of the call is written when the far end hangs up: the call
+    must not depend on a Hangup event that may never arrive.
+    """
+
+    with tempfile.TemporaryDirectory() as tmp:
+        store = asyncio.run(
+            _replay_outbound_call(CALLEE_HANGS_UP[:1], Path(tmp))
+        )
+        assert len(store.rows) == 1, store.rows
+        assert store.rows[0][0] == "SIP/1010-00002080", store.rows
+    print("ok  the far end hangup writes the row of the call")
+
+
+def test_a_call_that_starts_while_another_one_ends_is_detected() -> None:
+    """A new call must be detected even when another call ends at the time.
+
+    Every AMI event is handled in its own task: the Newchannel handler adds
+    its session to the dict of the sessions while the handler of the Hangup
+    event takes a session out of it.  Iterating over the dict itself would
+    end in "dictionary changed size during iteration" - and the new call
+    would never be detected, so it would never be recorded.
+    """
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _config(Path(tmp))
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [DetectionRow(channel="1010", crmid=11)]
+
+            class FakeSession:
+                channel = "SIP/1010-00000009"
+                peer = None
+
+            # another task detects a call in the same moment
+            def local_peer(channel):
+                service.sessions["SIP/1010-00000010"] = FakeSession()
+                return None
+
+            service._local_peer = local_peer  # type: ignore[assignment]
+            service.sessions["SIP/1010-00000009"] = FakeSession()
+
+            await service.on_event(
+                service.manager,
+                Message(
+                    {
+                        "Event": "Newchannel",
+                        "Channel": "SIP/1010-00000011",
+                        "CallerIDNum": "1010",
+                        "Uniqueid": "1699999999.7",
+                    }
+                ),
+            )
+            assert "SIP/1010-00000011" in service.sessions, service.sessions
+
+    asyncio.run(scenario())
+    print("ok  a call that starts while another one ends is detected")
+
+
+def test_the_row_is_written_when_the_direction_cannot_be_resolved() -> None:
+    """A call that cannot be classified is stored all the same.
+
+    The direction of a call is a warning, not a lost call: the row of the
+    call has to be written even when the direction cannot be found.
+    """
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _config(Path(tmp))
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [DetectionRow(channel="1010", crmid=11)]
+            store = RowStore()
+            service.store = store  # type: ignore[assignment]
+
+            def broken_direction(session):
+                raise RuntimeError("the direction is not known")
+
+            service._resolve_direction = broken_direction  # type: ignore[assignment]
+
+            async def event(**headers):
+                await service.on_event(service.manager, Message(headers))
+
+            await event(
+                Event="Newchannel",
+                Channel="SIP/1010-00000001",
+                CallerIDNum="1010",
+                Uniqueid="1699999999.7",
+            )
+            await event(
+                Event="Newstate", Channel="SIP/1010-00000001", ChannelState="4"
+            )
+            await asyncio.sleep(0)
+            await event(
+                Event="Hangup", Channel="SIP/1010-00000001", Cause="16"
+            )
+            if service._tasks:
+                await asyncio.gather(*list(service._tasks), return_exceptions=True)
+
+            assert len(store.rows) == 1, store.rows
+            assert store.rows[0][0] == "SIP/1010-00000001", store.rows
+
+    asyncio.run(scenario())
+    print("ok  the row is written when the direction cannot be resolved")
+
+
+def test_the_cdr_event_closes_a_call_whose_hangup_was_lost() -> None:
+    """The CDR is the last event of a call.
+
+    It closes the leg whose Hangup event was lost, so that the call shows
+    up in the calls table all the same.
+    """
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _config(Path(tmp))
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [DetectionRow(channel="1010", crmid=11)]
+            store = RowStore()
+            service.store = store  # type: ignore[assignment]
+
+            async def event(**headers):
+                await service.on_event(service.manager, Message(headers))
+
+            await event(
+                Event="Newchannel",
+                Channel="SIP/1010-00000001",
+                CallerIDNum="1010",
+                Uniqueid="1699999999.7",
+            )
+            await event(
+                Event="Newstate", Channel="SIP/1010-00000001", ChannelState="4"
+            )
+            await asyncio.sleep(0)
+
+            # the Hangup event never arrives, only the CDR
+            await event(
+                Event="Cdr",
+                Channel="SIP/1010-00000001",
+                Uniqueid="1699999999.7",
+            )
+            if service._tasks:
+                await asyncio.gather(*list(service._tasks), return_exceptions=True)
+
+            assert len(store.rows) == 1, store.rows
+            assert store.rows[0][0] == "SIP/1010-00000001", store.rows
+
+    asyncio.run(scenario())
+    print("ok  the CDR event closes a call whose hangup was lost")
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     test_raw_to_wav()
@@ -3184,6 +3516,11 @@ def main() -> int:
     test_a_wav_file_is_only_read_when_asterisk_closed_it()
     test_the_calls_table_is_written_with_the_columns_it_has()
     test_the_calls_table_write_test()
+    test_the_call_is_stored_whatever_hangs_up_first()
+    test_the_far_end_hangup_writes_the_row_of_the_call()
+    test_a_call_that_starts_while_another_one_ends_is_detected()
+    test_the_row_is_written_when_the_direction_cannot_be_resolved()
+    test_the_cdr_event_closes_a_call_whose_hangup_was_lost()
     print("\nall smoke tests passed")
     return 0
 
