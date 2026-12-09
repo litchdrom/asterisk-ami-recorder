@@ -11,12 +11,126 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass, field, fields
+from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 import yaml
 
 from .env import apply_env_file, find_env_file
+
+
+def resolve_timezone(name: str, log=None) -> tzinfo:
+    """The timezone the timestamps are written in.
+
+    An empty name means the local time of the server the recorder runs on.
+    A name is either a zone of the IANA database ("Europe/Moscow") or a
+    fixed offset ("+03:00", "UTC+3").
+    """
+
+    text = (name or "").strip()
+    if not text:
+        # the local time of this server
+        zone = _server_zone_name()
+        if zone:
+            found = _zone_info(zone)
+            if found is not None:
+                return found
+        return _local_offset()
+
+    offset = _fixed_offset(text)
+    if offset is not None:
+        return timezone(offset)
+
+    found = _zone_info(text)
+    if found is not None:
+        return found
+
+    if log is not None:
+        log.warning(
+            "the timezone %r is not known - the local time of the server is "
+            "used instead",
+            text,
+        )
+    return _local_offset()
+
+
+def _zone_info(name: str) -> Optional[tzinfo]:
+    """The zone of the IANA database, or None when it is unknown."""
+
+    try:
+        from zoneinfo import ZoneInfo
+
+        return ZoneInfo(name)
+    except Exception:
+        return None
+
+
+def _local_offset() -> tzinfo:
+    """The offset of this server at this moment."""
+
+    return datetime.now().astimezone().tzinfo or timezone.utc
+
+
+def _server_zone_name() -> str:
+    """The name of the timezone of this machine ("Europe/Moscow").
+
+    Linux keeps it in /etc/timezone or as the target of /etc/localtime.
+    On other systems the name is unknown and the current offset is used.
+    """
+
+    try:
+        text = Path("/etc/timezone").read_text(encoding="utf-8").strip()
+        if text:
+            return text
+    except OSError:
+        pass
+    try:
+        target = os.readlink("/etc/localtime")
+    except OSError:
+        return ""
+    marker = "/zoneinfo/"
+    index = target.find(marker)
+    if index >= 0:
+        return target[index + len(marker) :]
+    return ""
+
+
+def _fixed_offset(text: str) -> Optional[timedelta]:
+    """The offset of "+03:00", "UTC+3", "-03:00" or "-3"."""
+
+    value = text.upper().strip()
+    if value.startswith("UTC"):
+        value = value[3:].strip() or "+0"
+    if not value:
+        return None
+    sign = 1
+    if value[0] in "+-":
+        sign = -1 if value[0] == "-" else 1
+        value = value[1:].strip()
+    if not value:
+        return None
+    hours = minutes = 0
+    if ":" in value:
+        parts = value.split(":")
+        if len(parts) != 2 or not all(part.isdigit() for part in parts):
+            return None
+        hours, minutes = int(parts[0]), int(parts[1])
+    elif value.isdigit():
+        hours = int(value)
+    else:
+        return None
+    return timedelta(hours=sign * hours, minutes=sign * minutes)
+
+
+def to_local(moment: Optional[datetime], tz: tzinfo) -> Optional[datetime]:
+    """A moment in the given timezone, without a zone (the database)."""
+
+    if moment is None:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(tz).replace(tzinfo=None)
 
 
 class ConfigError(RuntimeError):
@@ -293,6 +407,10 @@ class AppConfig:
     log_level: str = "INFO"
     log_file: str = ""
     audit_log: str = "/var/log/asterisk-ami-recorder/audit.jsonl"
+    # The timezone the timestamps are written in: the calls table, the body
+    # that is sent to MANGO and the audit log.  Empty = the local time of
+    # the server the recorder runs on ("Europe/Moscow" for UTC+3).
+    timezone: str = ""
     # The .env file the secrets were read from (empty = none).  It is set
     # automatically, it does not have to be written in the config file.
     env_file: str = ""
@@ -339,6 +457,7 @@ class AppConfig:
             audit_log=raw.get(
                 "audit_log", "/var/log/asterisk-ami-recorder/audit.jsonl"
             ),
+            timezone=raw.get("timezone", ""),
             env_file=str(env_path) if env_path else "",
         )
         cfg.validate()

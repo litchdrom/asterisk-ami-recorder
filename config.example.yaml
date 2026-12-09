@@ -12,6 +12,12 @@ log_level: INFO
 log_file: ""                                        # /var/log/asterisk-ami-recorder/recorder.log
 audit_log: "/var/log/asterisk-ami-recorder/audit.jsonl"
 
+# The timezone the timestamps are written in: the calls table, the body that
+# is sent to MANGO and the audit log.  Empty = the local time of the server the
+# recorder runs on.  A zone of the IANA database ("Europe/Moscow") or a fixed
+# offset ("+03:00", "UTC+3") may be given.
+timezone: ""
+
 ami:
   host: "127.0.0.1"
   port: 5038

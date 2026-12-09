@@ -194,6 +194,7 @@ chmod 750 /var/spool/asterisk/monitor
 | `mango.employee_side` | which track holds the employee: `tx` (it speaks) or `rx` (it hears) |
 | `mango.member_channel` | `auto` (derived from `employee_side`), or `1` / `-1` |
 | `mango.diarization` | `false` for a stereo file, `true` for a single channel file |
+| `timezone` | the timezone of the timestamps — empty = the local time of the server |
 
 ### The detection table
 
@@ -700,6 +701,28 @@ the missing ones are better added:
 ```console
 .venv/bin/python -m mango_recorder --config config.yaml --migrate-calls
 ```
+
+### The time of the call
+
+**Every timestamp is written in the local time of the server the recorder runs
+on** — not in UTC. That is the time in the calls table (`started_at`,
+`stopped_at`, `created_at`, `updated_at`), the `created` field of the body that
+is sent to MANGO and the audit log.
+
+The recorder takes the timezone of the machine itself (`/etc/timezone`, so the
+summer time is included). When the server has no timezone of its own, the
+offset of the moment is used. A different one can be set in the configuration:
+
+```yaml
+# empty = the local time of the server
+timezone: "Europe/Moscow"    # a zone of the IANA database
+# timezone: "+03:00"         # or a fixed offset
+# timezone: "UTC+3"           # the same
+```
+
+An unknown name is reported in the log and the local time of the server is used
+instead. The length of a call (`duration_s`) does not depend on the timezone:
+the recorder measures it with one clock.
 
 ## 4. Running and checking
 

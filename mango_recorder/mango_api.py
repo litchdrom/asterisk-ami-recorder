@@ -108,7 +108,9 @@ class CallMeta:
     direction: str
     from_number: str
     to_number: str
-    created_utc: datetime
+    # The start of the call, in the timezone of the recorder (the local time
+    # of the server).
+    created: datetime
     member_channel: int
     diarization: bool = False
     member_id: Optional[int] = None
@@ -118,7 +120,7 @@ class CallMeta:
             "from": self.from_number,
             "to": self.to_number,
             "direction": self.direction,
-            "created": self.created_utc.strftime("%Y-%m-%d %H:%M:%S"),
+            "created": self.created.strftime("%Y-%m-%d %H:%M:%S"),
             "member_channel": self.member_channel,
             "diarization": self.diarization,
         }

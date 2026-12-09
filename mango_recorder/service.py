@@ -32,7 +32,7 @@ from panoramisk import Manager
 
 from . import audio
 from .calls import STATUS_PENDING, CallStore
-from .config import AppConfig
+from .config import AppConfig, resolve_timezone, to_local
 from .detection import (
     DetectionTable,
     base_channel,
@@ -73,6 +73,8 @@ _AMI_META_HEADERS = {
 
 
 def _utcnow() -> datetime:
+    """The moment, in UTC.  It is written in the timezone of the recorder."""
+
     return datetime.now(timezone.utc)
 
 
@@ -354,6 +356,9 @@ class RecorderService:
         self.call_legs: Dict[str, List[str]] = {}
         # The directory Asterisk writes the recordings into.
         self.monitored_dir: str = ""
+        # The timezone the timestamps are written in: the local time of the
+        # server, or the one of the configuration.
+        self.tz = resolve_timezone(getattr(cfg, "timezone", ""), log)
         self._tasks: set = set()
 
     # ------------------------------------------------------------- lifecycle
@@ -2124,7 +2129,8 @@ class RecorderService:
             direction=direction,
             from_number=from_number,
             to_number=to_number,
-            created_utc=started_at or session.created_at,
+            # MANGO gets the time of the server, not the time of Greenwich
+            created=to_local(started_at or session.created_at, self.tz),
             member_channel=self._member_channel(),
             diarization=self.cfg.mango.diarization,
         )
@@ -2152,7 +2158,7 @@ class RecorderService:
                 or self.cfg.detection.default_direction.upper(),
                 from_number=session.from_number or session.caller_id,
                 to_number=session.to_number or session.connected_line,
-                created_utc=started or session.created_at,
+                created=to_local(started or session.created_at, self.tz),
                 member_channel=self._member_channel(),
                 diarization=self.cfg.mango.diarization,
             )
@@ -2200,6 +2206,15 @@ class RecorderService:
 
     # ---------------------------------------------------------------- audit
 
+    def _local_iso(self, moment: Optional[datetime]) -> Optional[str]:
+        """A moment in the timezone of the recorder, with its offset."""
+
+        if moment is None:
+            return None
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        return moment.astimezone(self.tz).isoformat()
+
     def _audit(
         self,
         session: CallSession,
@@ -2208,7 +2223,7 @@ class RecorderService:
         call_id: Optional[int] = None,
     ) -> None:
         record = {
-            "ts": _utcnow().isoformat(),
+            "ts": self._local_iso(_utcnow()),
             "call_id": call_id,
             "channel": session.channel,
             "peer": session.peer,
@@ -2225,8 +2240,8 @@ class RecorderService:
             "skip_reason": session.skip_reason,
             "from": session.from_number or session.caller_id,
             "to": session.to_number or session.connected_line,
-            "start_utc": leg.started_at.isoformat() if leg.started_at else None,
-            "stop_utc": leg.stopped_at.isoformat() if leg.stopped_at else None,
+            "start": self._local_iso(leg.started_at),
+            "stop": self._local_iso(leg.stopped_at),
             "duration_s": _duration(leg.started_at, leg.stopped_at),
             "stereo": {
                 "order": self.cfg.recording.stereo_order,

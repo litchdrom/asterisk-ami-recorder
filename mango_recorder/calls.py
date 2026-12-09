@@ -22,12 +22,13 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import pymysql
 
-from .config import AppConfig
+from .config import AppConfig, resolve_timezone, to_local
 
 STATUS_PENDING = "pending"
 STATUS_DONE = "done"
@@ -81,6 +82,7 @@ INSERT_COLUMNS: Tuple[str, ...] = (
     "wav_file",
     "status",
     "payload",
+    "created_at",
 )
 
 # The columns of the UPDATE that stores the outcome of the upload.
@@ -91,6 +93,7 @@ FINISH_COLUMNS: Tuple[str, ...] = (
     "http_status",
     "error",
     "attempts",
+    "updated_at",
 )
 
 
@@ -128,6 +131,9 @@ class CallStore:
         self.available = False
         self._warned = False
         self.failures = 0
+        # The timezone the timestamps are written in: the local time of the
+        # server, or the one of the configuration.
+        self.tz = resolve_timezone(getattr(cfg, "timezone", ""), log)
         # The columns the table really has (None = not known yet).
         self._columns: Optional[Set[str]] = None
 
@@ -314,6 +320,10 @@ class CallStore:
         started = getattr(leg, "started_at", None) or session.started_at
         started = started or session.created_at
         stopped = getattr(leg, "stopped_at", None) or session.stopped_at
+        # The times are written in the timezone of the recorder: the local
+        # time of the server, not the time of Greenwich.
+        tz = self.tz
+        now = datetime.now(timezone.utc)
         values: Dict[str, Any] = {
             "channel": session.channel,
             "uniqueid": session.uniqueid or None,
@@ -325,12 +335,13 @@ class CallStore:
             "direction_source": session.direction_source,
             "from_number": meta.from_number,
             "to_number": meta.to_number,
-            "started_at": started.replace(tzinfo=None) if started else None,
-            "stopped_at": stopped.replace(tzinfo=None) if stopped else None,
+            "started_at": to_local(started, tz),
+            "stopped_at": to_local(stopped, tz),
             "duration_s": _duration(started, stopped),
             "wav_file": wav_file,
             "status": status,
             "payload": json_body,
+            "created_at": to_local(now, tz),
         }
 
         columns = self._usable(INSERT_COLUMNS)
@@ -402,12 +413,14 @@ class CallStore:
             return
         status = STATUS_DONE if (result is not None and result.ok) else STATUS_FAILED
         message = error or (result.error if result is not None else "not uploaded")
+        tz = self.tz
         values: Dict[str, Any] = {
             "status": status,
             "mango_result": result.result_code if result is not None else None,
             "request_id": result.request_id if result is not None else None,
             "http_status": result.http_status if result is not None else 0,
             "error": str(message)[:512],
+            "updated_at": to_local(datetime.now(timezone.utc), tz),
         }
 
         columns = self._usable(FINISH_COLUMNS)
@@ -481,10 +494,15 @@ class CallStore:
 
         if not self.available:
             return
-        columns = self._usable(("status", "error", "attempts"))
+        columns = self._usable(("status", "error", "attempts", "updated_at"))
         sets: List[str] = []
         args: List[Any] = []
-        values = {"status": STATUS_FAILED, "error": str(error)[:512]}
+        tz = self.tz
+        values = {
+            "status": STATUS_FAILED,
+            "error": str(error)[:512],
+            "updated_at": to_local(datetime.now(timezone.utc), tz),
+        }
         for name in columns:
             if name == "attempts":
                 sets.append("`attempts` = `attempts` + 1")

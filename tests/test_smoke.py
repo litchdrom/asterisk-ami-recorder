@@ -152,7 +152,7 @@ def test_payload() -> None:
         direction="OUT",
         from_number="7001",
         to_number="375291234567",
-        created_utc=datetime(2026, 12, 1, 21, 39, 58, tzinfo=timezone.utc),
+        created=datetime(2026, 12, 1, 21, 39, 58, tzinfo=timezone.utc),
         member_channel=-1,
         diarization=False,
     )
@@ -566,7 +566,7 @@ def test_calls_store() -> None:
         direction="OUT",
         from_number="7001",
         to_number="375291234567",
-        created_utc=Session.started_at,
+        created=Session.started_at,
         member_channel=-1,
     )
     client = MangoClient(cfg.mango, LOG)
@@ -675,7 +675,7 @@ def test_multipart_signature_roundtrip() -> None:
         direction="OUT",
         from_number="7001",
         to_number="375291234567",
-        created_utc=datetime(2026, 12, 1, 21, 39, 58, tzinfo=timezone.utc),
+        created=datetime(2026, 12, 1, 21, 39, 58, tzinfo=timezone.utc),
         member_channel=-1,
     )
 
@@ -3091,7 +3091,7 @@ def test_the_calls_table_is_written_with_the_columns_it_has() -> None:
         direction="OUT",
         from_number="1010",
         to_number="375291234567",
-        created_utc=Session.created_at,
+        created=Session.created_at,
         member_channel=-1,
     )
     call_id = store.create(Session(), meta, "{}", "mango_11_x.wav")
@@ -4113,6 +4113,148 @@ def test_the_linkedid_rule() -> None:
     print("ok  the linkedid rule")
 
 
+def test_the_timestamps_are_the_local_time() -> None:
+    """The times are written in the local time of the server, not in UTC.
+
+    The calls table, the body that is sent to MANGO and the audit log carry
+    the time of the server the recorder runs on (UTC+3 for a server in
+    Moscow).
+    """
+
+    from datetime import timedelta
+
+    from mango_recorder import service as service_module
+    from mango_recorder.calls import CallStore
+    from mango_recorder.config import resolve_timezone, to_local
+
+    moment = datetime(2026, 12, 1, 21, 39, 58, tzinfo=timezone.utc)
+
+    # the forms of the option
+    moscow = resolve_timezone("Europe/Moscow")
+    assert moscow.utcoffset(moment) == timedelta(hours=3), moscow
+    assert resolve_timezone("+03:00").utcoffset(moment) == timedelta(hours=3)
+    assert resolve_timezone("UTC+3").utcoffset(moment) == timedelta(hours=3)
+    assert resolve_timezone("-03:00").utcoffset(moment) == timedelta(hours=-3)
+
+    # no name: the local time of this machine
+    assert to_local(moment, resolve_timezone("")) == moment.astimezone().replace(
+        tzinfo=None
+    )
+
+    # an unknown name does not stop the recorder
+    assert resolve_timezone("nonsense") is not None
+
+    # the local time is what is written
+    assert to_local(moment, moscow) == datetime(2026, 12, 2, 0, 39, 58)
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            cfg = _config(directory)
+            cfg.timezone = "Europe/Moscow"
+            cfg.calls.enabled = True
+            connection = FakeConnection()
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [DetectionRow(channel="PJSIP/7001", crmid=11)]
+            service.store = CallStore(cfg, LOG, connect=lambda: connection)
+
+            uploads = []
+
+            def fake_upload(path, meta=None, payload=None, json_body=None):
+                uploads.append((Path(path), json_body))
+                return UploadResult(ok=True, result_code=1000, request_id=4242)
+
+            service.mango.upload = fake_upload  # type: ignore[assignment]
+
+            # the clock of the recorder: a fixed moment in UTC
+            original = service_module._utcnow
+            service_module._utcnow = lambda: moment
+            try:
+                await service.on_event(
+                    service.manager,
+                    Message(
+                        {
+                            "Event": "Newchannel",
+                            "Channel": "PJSIP/7001-00000001",
+                            "CallerIDNum": "7001",
+                            "ConnectedLineNum": "375291234567",
+                            "Uniqueid": "1699999999.7",
+                        }
+                    ),
+                )
+                await service.on_event(
+                    service.manager,
+                    Message(
+                        {
+                            "Event": "Newstate",
+                            "Channel": "PJSIP/7001-00000001",
+                            "ChannelState": "4",
+                            "ChannelStateDesc": "Up",
+                        }
+                    ),
+                )
+                await asyncio.sleep(0)
+
+                # Asterisk writes the two mono files
+                base = "mango_11_16999999997"
+
+                def write_mono(path: Path, values) -> None:
+                    with wave.open(str(path), "wb") as handle:
+                        handle.setnchannels(1)
+                        handle.setsampwidth(2)
+                        handle.setframerate(8000)
+                        handle.writeframes(
+                            b"".join(struct.pack("<h", v) for v in values)
+                        )
+
+                write_mono(directory / f"{base}-rx.wav", [1, 2, 3, 4])
+                write_mono(directory / f"{base}-tx.wav", [10, 20, 30, 40])
+
+                await service.on_event(
+                    service.manager,
+                    Message(
+                        {
+                            "Event": "Hangup",
+                            "Channel": "PJSIP/7001-00000001",
+                            "Cause": "0",
+                            "Uniqueid": "1699999999.7",
+                        }
+                    ),
+                )
+                if service._tasks:
+                    await asyncio.gather(*list(service._tasks), return_exceptions=True)
+            finally:
+                service_module._utcnow = original
+
+            # MANGO gets the local time
+            assert len(uploads) == 1, uploads
+            payload = json.loads(uploads[0][1])
+            assert payload["created"] == "2026-12-02 00:39:58", payload
+
+            # the calls table gets the local time
+            insert = [
+                s for s in connection.statements if s[0].upper().startswith("INSERT")
+            ]
+            assert len(insert) == 1, connection.statements
+            local = datetime(2026, 12, 2, 0, 39, 58)
+            assert insert[0][1][10] == local, insert[0][1]  # started_at
+            assert insert[0][1][11] == local, insert[0][1]  # stopped_at
+            assert insert[0][1][16] is not None, insert[0][1]  # created_at
+            assert insert[0][1][16].tzinfo is None, insert[0][1]
+
+            # the audit log carries the local time with its offset
+            record = json.loads(
+                (directory / "audit.jsonl").read_text(encoding="utf-8").strip()
+            )
+            assert record["start"] == "2026-12-02T00:39:58+03:00", record
+            assert record["stop"] == "2026-12-02T00:39:58+03:00", record
+            assert record["ts"] == "2026-12-02T00:39:58+03:00", record
+
+    asyncio.run(scenario())
+    print("ok  the timestamps are the local time")
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     test_raw_to_wav()
@@ -4183,6 +4325,7 @@ def main() -> int:
     test_an_internal_call_to_a_channel_with_letters_is_skipped()
     test_the_pure_channel_rule()
     test_the_linkedid_rule()
+    test_the_timestamps_are_the_local_time()
     print("\nall smoke tests passed")
     return 0
 
