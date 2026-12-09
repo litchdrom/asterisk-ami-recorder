@@ -136,6 +136,10 @@ class DetectionConfig:
     #               classify it with network_channel_patterns (a Local channel
     #               is never the outer leg, so its own Dial role is useless)
     #   "dial"   -> the described channel is the Dial Source => OUT, else IN
+    #   "channel"-> the channels of the call decide everything: the role of
+    #               the described channel in the Dial event gives the
+    #               direction, and a far end that is not a network channel
+    #               means an internal call (skipped, never uploaded)
     direction_rule: str = "origin"
     # Channels that carry calls from the network.  Used by the "origin" rule.
     network_channel_patterns: tuple = (
@@ -371,8 +375,10 @@ class AppConfig:
             raise ConfigError("calls.table is required")
         if self.detection.default_direction.upper() not in ("IN", "OUT"):
             raise ConfigError("detection.default_direction must be 'IN' or 'OUT'")
-        if self.detection.direction_rule not in ("origin", "dial"):
-            raise ConfigError("detection.direction_rule must be 'origin' or 'dial'")
+        if self.detection.direction_rule not in ("origin", "dial", "channel"):
+            raise ConfigError(
+                "detection.direction_rule must be 'origin', 'dial' or 'channel'"
+            )
 
 
 def mango_config_from_env() -> MangoConfig:

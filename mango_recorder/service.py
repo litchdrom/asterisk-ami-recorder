@@ -1830,12 +1830,103 @@ class RecorderService:
             )
         return None
 
+    def _far_end(self, session: CallSession) -> str:
+        """The channel at the other end of the call.
+
+        The middle of a call - a Local channel, a leg that somebody else
+        dialled - is not the far end: the call went through it.
+        """
+
+        channel = self._leg(session.channel)
+        dialled = {
+            self._leg(destination)
+            for _source, destination, _caller, _connected, _dialstring in self.dial_edges
+        }
+        far = ""
+        for source, destination, _caller, _connected, _dialstring in self.dial_edges:
+            if self._leg(source) == channel:
+                candidate = destination
+            elif self._leg(destination) == channel:
+                candidate = source
+            else:
+                continue
+            if self._leg(candidate) in dialled:
+                # a leg that somebody dialled: the middle of the call
+                continue
+            far = candidate
+        return far
+
+    def _looks_like_network(self, channel: str) -> Optional[bool]:
+        """True when the channel carries the calls of the network.
+
+        Only the name patterns and the Asterisk context decide - the
+        numbering plan is not used here: it would call every number that
+        is not an extension a network channel, and the far end of a call
+        that stays inside the PBX is just such a number.
+        """
+
+        if not channel:
+            return None
+        if channel.lower().startswith("local/"):
+            return None
+        base = base_channel(channel)
+        for pattern in self.cfg.detection.network_channel_patterns:
+            if fnmatch.fnmatch(channel, pattern) or fnmatch.fnmatch(base, pattern):
+                return True
+        contexts = self.cfg.detection.network_contexts
+        if contexts:
+            context = self.channel_info.get(channel, {}).get("context", "")
+            if context:
+                for pattern in contexts:
+                    if fnmatch.fnmatch(context, pattern):
+                        return True
+        return None
+
+    def _channel_decision(self, session: CallSession) -> Optional[Tuple[str, str]]:
+        """The direction and the kind of a call, decided by the channels.
+
+        The role of the described channel in the Dial event says where the
+        call came from: it was the source, the employee called out; it was
+        the destination, the call came in.  The far end of the call says
+        whether the call left the PBX: a network channel means it did, any
+        other channel means the call stayed inside - an internal call,
+        which is never uploaded.
+        """
+
+        role = session.dial_direction
+        if not role:
+            return None
+        far = self._far_end(session)
+        if far and far.lower().startswith("local/"):
+            # the far end is the middle of the call: the channels do not say
+            return None
+        if far and self._looks_like_network(far) is not True:
+            # the call did not leave the PBX: it is an internal call
+            session.skip = True
+            session.skip_reason = (
+                f"internal call: the far end {far} is not a network channel"
+            )
+            return "IN", "ami:channel:internal"
+        return role, "ami:channel:role"
+
     def _resolve_direction(self, session: CallSession) -> Tuple[str, str]:
         """Return (direction, source) for the call."""
 
         row_direction = getattr(session.row, "direction", None)
         if row_direction:
             return row_direction, "db"
+
+        if self.cfg.detection.direction_rule == "channel":
+            decision = self._channel_decision(session)
+            if decision:
+                return decision
+            self.log.warning(
+                "the channels of %s do not say where the call came from: "
+                "using %s",
+                session.channel,
+                self.cfg.detection.default_direction.upper(),
+            )
+            return self.cfg.detection.default_direction.upper(), "default"
 
         if self.cfg.detection.direction_rule == "origin":
             origin = self._find_origin(session)

@@ -3874,6 +3874,112 @@ def test_an_internal_call_to_a_channel_with_letters_is_skipped() -> None:
     print("ok  an internal call to a channel with letters is skipped")
 
 
+def test_the_pure_channel_rule() -> None:
+    """Everything is decided by the channels of the call.
+
+    The role of the described channel in the Dial event says where the
+    call came from, the far end of the call says whether it left the
+    PBX.  No number, no extension column and no numbering plan are
+    needed for it.
+    """
+
+    async def scenario() -> None:
+        async def run(events, hangup):
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg = _config(Path(tmp))
+                cfg.detection.direction_rule = "channel"
+                cfg.detection.network_channel_patterns = ("SIP/sev*",)
+                service = RecorderService(cfg, LOG)
+                service.manager = FakeManager()
+                service.table.rows = [
+                    DetectionRow(channel="00607", crmid=406797983, extension="307"),
+                    DetectionRow(channel="307a", crmid=406797983, extension="307"),
+                ]
+                store = RowStore()
+                service.store = store  # type: ignore[assignment]
+
+                async def event(**headers):
+                    await service.on_event(service.manager, Message(headers))
+
+                for headers in events:
+                    await event(**headers)
+                await asyncio.sleep(0.02)
+                await event(**hangup)
+                await asyncio.sleep(0.02)
+                if service._tasks:
+                    await asyncio.gather(
+                        *list(service._tasks), return_exceptions=True
+                    )
+
+                audit = Path(cfg.audit_log)
+                record = {}
+                if audit.exists():
+                    record = json.loads(audit.read_text(encoding="utf-8").strip())
+                return store.rows, record
+
+        # the employee calls out: the far end is a network channel
+        rows, record = await run(
+            [
+                dict(Event="Newchannel", Channel="SIP/00607-00002080",
+                     CallerIDNum="78126007007", Uniqueid="1796327280.15258",
+                     Linkedid="1796327280.15258"),
+                dict(Event="Newchannel", Channel="SIP/sev_porno-00002081",
+                     CallerIDNum="89110840162", Uniqueid="1796327280.15259",
+                     Linkedid="1796327280.15258"),
+                dict(Event="DialBegin", Channel="SIP/00607-00002080",
+                     DestChannel="SIP/sev_porno-00002081", CallerIDNum="8126007007",
+                     DestCallerIDNum="89110840162",
+                     DialString="sev_porno/89110840162"),
+            ],
+            dict(Event="Hangup", Channel="SIP/00607-00002080", Cause="16"),
+        )
+        assert len(rows) == 1, rows
+        assert record["skipped"] is False, record
+        assert record["direction"] == "OUT", record
+        assert record["direction_source"] == "ami:channel:role", record
+
+        # a customer calls in: the far end is a network channel
+        rows, record = await run(
+            [
+                dict(Event="Newchannel", Channel="SIP/sev_porno-0000363b",
+                     CallerIDNum="89110840162", Uniqueid="1796400063.25626",
+                     Linkedid="1796400063.25626"),
+                dict(Event="Newchannel", Channel="SIP/00607-0000363c",
+                     CallerIDNum="78126007007", Uniqueid="1796400063.25627",
+                     Linkedid="1796400063.25626"),
+                dict(Event="DialBegin", Channel="SIP/sev_porno-0000363b",
+                     DestChannel="SIP/00607-0000363c", CallerIDNum="89110840162",
+                     DestCallerIDNum="78126007007", DialString="00607/307"),
+            ],
+            dict(Event="Hangup", Channel="SIP/00607-0000363c", Cause="16"),
+        )
+        assert len(rows) == 1, rows
+        assert record["skipped"] is False, record
+        assert record["direction"] == "IN", record
+
+        # an employee calls a colleague: the far end is not a network channel
+        rows, record = await run(
+            [
+                dict(Event="Newchannel", Channel="SIP/00993-00003370",
+                     CallerIDNum="78126454050", Uniqueid="1796821039.24873",
+                     Linkedid="1796821039.24873"),
+                dict(Event="Newchannel", Channel="SIP/00607-00003371",
+                     CallerIDNum="74955892709", Uniqueid="1796821039.24874",
+                     Linkedid="1796821039.24873"),
+                dict(Event="DialBegin", Channel="SIP/00993-00003370",
+                     DestChannel="SIP/00607-00003371", CallerIDNum="78126454050",
+                     DestCallerIDNum="74955892709", DialString="00607/307"),
+            ],
+            dict(Event="Hangup", Channel="SIP/00607-00003371", Cause="16"),
+        )
+        assert rows == [], rows
+        assert record["skipped"] is True, record
+        assert record["direction_source"] == "ami:channel:internal", record
+
+    asyncio.run(scenario())
+    print("ok  the pure channel rule")
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     test_raw_to_wav()
@@ -3942,6 +4048,7 @@ def main() -> int:
     test_a_channel_with_a_letter_in_its_name_is_detected()
     test_the_peer_decision_uses_the_dialled_number()
     test_an_internal_call_to_a_channel_with_letters_is_skipped()
+    test_the_pure_channel_rule()
     print("\nall smoke tests passed")
     return 0
 

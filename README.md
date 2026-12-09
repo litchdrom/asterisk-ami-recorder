@@ -405,6 +405,36 @@ The numbering plan is only used when it is configured — without
 `extension_number_ranges` and `peer_number_ranges` the channel names and the
 contexts decide, as before.
 
+#### The pure channel rule
+
+`detection.direction_rule: "channel"` decides everything with the **channels**
+of the call — no number, no `extension` column, no numbering plan:
+
+| rule | what it looks at | result |
+|---|---|---|
+| the role of the described channel in the `Dial` event | source → the employee called out, destination → the call came in | `OUT` / `IN` |
+| the far end of the call | a network channel → the call left the PBX, any other channel → the call stayed inside | internal → **skipped** |
+
+```yaml
+detection:
+  direction_rule: "channel"
+  network_channel_patterns: ["SIP/sev*"]   # your trunks: everything else is yours
+```
+
+For the three calls of a PBX that has the trunk `SIP/sev_porno` and the
+extensions `00607`, `307a` and `00993`:
+
+| call | described channel | far end | result |
+|---|---|---|---|
+| the employee calls out | `SIP/00607` (source) | `SIP/sev_porno` (a trunk) | `OUT` — stored and uploaded |
+| a customer calls in | `SIP/00607` (destination) | `SIP/sev_porno` (a trunk) | `IN` — stored and uploaded |
+| an employee calls a colleague | `SIP/00607` (destination) | `SIP/00993` (not a trunk) | internal — skipped |
+
+The price of the rule: **every far end that is not a declared trunk is treated
+as internal**, so a call to another PBX that is not a trunk of yours would be
+skipped. Declare your trunks in `network_channel_patterns` (or in
+`network_contexts`) and the rule is exact.
+
 If the described channel of such a call is the trunk leg itself
 (`SIP/00607`), put a pattern for it into `detectionm` and set the
 `direction` column of that row, or use the `dial` rule

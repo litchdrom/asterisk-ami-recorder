@@ -58,6 +58,11 @@ detection:
   #             channel is never that leg) and classify it with the patterns
   #             below: network -> IN, internal extension -> OUT
   #   dial   -> the described channel is the Dial Source => OUT, else IN
+  #   channel-> the channels of the call decide everything: the role of the
+  #             described channel in the Dial event gives the direction and
+  #             a far end that is not a network channel means an internal
+  #             call (skipped, never uploaded).  No number and no extension
+  #             column are needed for this rule.
   direction_rule: "origin"
   network_channel_patterns:                        # your trunks / PSTN endpoints
     - "SIP/isp*"                                   # SIP/isp0 ... SIP/isp40
