@@ -3717,6 +3717,101 @@ def test_an_inbound_call_to_an_extension_is_not_skipped() -> None:
     print("ok  an inbound call to an extension is not skipped")
 
 
+def test_a_channel_with_a_letter_in_its_name_is_detected() -> None:
+    """A channel name is not always a number.
+
+    The row "307a" belongs to the channel "SIP/307a-00001234": the matcher
+    compares the name of the channel without its prefix, not only the
+    digits of the name.
+    """
+
+    cfg = _config(Path("."))
+    table = DetectionTable(cfg, LOG)
+    table.rows = [
+        DetectionRow(channel="00607", crmid=406797983, extension="307"),
+        DetectionRow(channel="307a", crmid=406797983, extension="307"),
+    ]
+
+    row = table.match("SIP/307a-00003372")
+    assert row is not None, "the row 307a must match its channel"
+    assert row.channel == "307a", row
+
+    # the numbers still work
+    row = table.match("SIP/00607-00003371")
+    assert row is not None and row.channel == "00607", row
+
+    # and a name is not a number: 307a is not 307
+    assert table.match("SIP/307-00003373") is None
+    print("ok  a channel with a letter in its name is detected")
+
+
+def test_the_peer_decision_uses_the_dialled_number() -> None:
+    """The number that was dialled decides, not the caller id of the callee.
+
+    The PBX presents another caller id to the callee (74955892709 here),
+    so only the DialString of the Dial event says which number was
+    dialled: 307 - an internal call.
+    """
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _config(Path(tmp))
+            cfg.detection.extension_number_ranges = ("101-599",)
+            cfg.detection.peer_number_ranges = ("00401-00999",)
+            cfg.detection.peer_internal_digit_lengths = (3, 4)
+            cfg.detection.peer_outbound_digit_lengths = (7, 10, 11)
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [
+                DetectionRow(channel="00607", crmid=406797983, extension="307"),
+            ]
+            store = RowStore()
+            service.store = store  # type: ignore[assignment]
+
+            async def event(**headers):
+                await service.on_event(service.manager, Message(headers))
+
+            await event(
+                Event="Newchannel",
+                Channel="SIP/00993-00003370",
+                CallerIDNum="78126454050",
+                Uniqueid="1796821039.24873",
+                Linkedid="1796821039.24873",
+            )
+            await event(
+                Event="Newchannel",
+                Channel="SIP/00607-00003371",
+                CallerIDNum="74955892709",
+                Uniqueid="1796821039.24874",
+                Linkedid="1796821039.24873",
+            )
+            await event(
+                Event="DialBegin",
+                Channel="SIP/00993-00003370",
+                DestChannel="SIP/00607-00003371",
+                CallerIDNum="78126454050",
+                DestCallerIDNum="74955892709",
+                DialString="00607/307",
+            )
+            await event(
+                Event="Hangup",
+                Channel="SIP/00607-00003371",
+                Cause="16",
+            )
+            if service._tasks:
+                await asyncio.gather(*list(service._tasks), return_exceptions=True)
+
+            # the number that was dialled is 307, not the caller id of the
+            # callee: the call is internal
+            assert store.rows == [], store.rows
+            audit = Path(cfg.audit_log).read_text(encoding="utf-8").strip()
+            record = json.loads(audit)
+            assert record["skipped"] is True, record
+
+    asyncio.run(scenario())
+    print("ok  the peer decision uses the dialled number")
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     test_raw_to_wav()
@@ -3782,6 +3877,8 @@ def main() -> int:
     test_a_call_to_an_access_code_is_skipped()
     test_a_call_out_of_an_extension_is_not_skipped()
     test_an_inbound_call_to_an_extension_is_not_skipped()
+    test_a_channel_with_a_letter_in_its_name_is_detected()
+    test_the_peer_decision_uses_the_dialled_number()
     print("\nall smoke tests passed")
     return 0
 

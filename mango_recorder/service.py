@@ -1697,8 +1697,18 @@ class RecorderService:
         return "unknown"
 
     def _dialled_number(self, session: CallSession) -> str:
-        """The number that was dialled to reach the far end of the call."""
+        """The number that was dialled to reach the far end of the call.
 
+        The ``DialString`` of the Dial event carries the number that was
+        dialled - the number the callee sees is something else (the PBX
+        may present another caller id).  When the dialplan dials the
+        access code of the channel, the extension behind that code is the
+        number that was dialled.
+        """
+
+        dialled = self._dialled_extension(session)
+        if dialled:
+            return dialled
         terminal = self._terminal_connected(session)
         if terminal:
             return terminal

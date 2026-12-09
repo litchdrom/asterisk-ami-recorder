@@ -337,6 +337,15 @@ class DetectionTable:
                     row_number = channel_number(row.channel)
                     if row_number and row_number == number:
                         return row
+            # The name of the channel without its prefix: the row "307a"
+            # belongs to the channel "SIP/307a-00001234" - a name is not
+            # always a number.
+            name = channel_extension(channel)
+            if name:
+                for row in self.rows:
+                    row_name = channel_extension(row.channel)
+                    if row_name and row_name == name:
+                        return row
 
         if mode in ("auto", "glob"):
             for row in self.rows:

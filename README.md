@@ -242,6 +242,7 @@ Three ways to write the channel, all of them work:
 |---|---|
 | `SIP/sev_porno` | the base name of `SIP/sev_porno-00002067` |
 | `1010` | every channel whose number is 1010 (`SIP/1010-00002068`) |
+| `307a` | every channel whose name is 307a (`SIP/307a-00003372`) |
 | `SIP/sev*` | every channel that starts with `SIP/sev` (glob) |
 | `SIP/sev_porno-00002067` | exactly this channel (the uniqueid changes) |
 
