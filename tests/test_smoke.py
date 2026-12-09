@@ -1420,7 +1420,7 @@ def test_internal_call_is_skipped() -> None:
                 await asyncio.gather(*list(service._tasks), return_exceptions=True)
 
             # nothing was uploaded, the recording files are gone
-            assert store.rows == [("SIP/00607-00000001", "IN", "skipped")], store.rows
+            assert store.rows == [], store.rows
             assert not (directory / rx_name).exists()
             assert not (directory / tx_name).exists()
 
@@ -2086,10 +2086,12 @@ def test_modern_ami_events() -> None:
                 Uniqueid="1796319272.15219",
             )
             assert service.dial_edges, service.dial_edges
-            source, destination, caller, connected = service.dial_edges[0]
+            source, destination, caller, connected, dialstring = service.dial_edges[0]
             assert source == "SIP/1010-00002066", source
             assert destination == "SIP/sev_porno-00002067", destination
             assert connected == "89110840162", connected
+            # the number that was dialled
+            assert dialstring == "sev_porno/89110840162", dialstring
 
             # the direction of the peer leg: it was dialled, so it is IN
             session = service.sessions["SIP/sev_porno-00002067"]
@@ -3460,6 +3462,261 @@ def test_the_cdr_event_closes_a_call_whose_hangup_was_lost() -> None:
     print("ok  the CDR event closes a call whose hangup was lost")
 
 
+def test_a_call_between_two_extensions_is_skipped() -> None:
+    """An internal call is not a customer call: it is not stored at all.
+
+    The extension 00993 calls the extension 307: the call lands on the peer
+    00607, which belongs to the extension 307.  The number that was dialled
+    is the one of our own extensions, so the call is internal - it is never
+    uploaded and it does not belong into the calls table.
+    """
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            cfg = _config(directory)
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [
+                DetectionRow(channel="00607", crmid=406797983, extension="307"),
+                DetectionRow(channel="1010", crmid=406797983, extension="307"),
+            ]
+            store = RowStore()
+            service.store = store  # type: ignore[assignment]
+
+            async def event(**headers):
+                await service.on_event(service.manager, Message(headers))
+
+            # the extension 00993 calls the extension 307
+            await event(
+                Event="Newchannel",
+                Channel="SIP/00993-00003370",
+                CallerIDNum="78126454050",
+                Uniqueid="1796821039.24873",
+                Linkedid="1796821039.24873",
+            )
+            await event(
+                Event="Newchannel",
+                Channel="SIP/00607-00003371",
+                CallerIDNum="74955892709",
+                Uniqueid="1796821039.24874",
+                Linkedid="1796821039.24873",
+            )
+            await event(
+                Event="DialBegin",
+                Channel="SIP/00993-00003370",
+                DestChannel="SIP/00607-00003371",
+                CallerIDNum="78126454050",
+                DestCallerIDNum="74955892709",
+                DialString="00607/307",
+            )
+            await event(
+                Event="Hangup",
+                Channel="SIP/00607-00003371",
+                Cause="16",
+            )
+            if service._tasks:
+                await asyncio.gather(*list(service._tasks), return_exceptions=True)
+
+            # nothing was stored and nothing was uploaded
+            assert store.rows == [], store.rows
+
+            audit = Path(cfg.audit_log).read_text(encoding="utf-8").strip()
+            record = json.loads(audit)
+            assert record["skipped"] is True, record
+            assert "internal call" in record["skip_reason"], record
+            assert record["direction"] == "IN", record
+            assert record["to"] == "307", record
+
+    asyncio.run(scenario())
+    print("ok  a call between two extensions is skipped")
+
+
+def test_a_call_to_an_access_code_is_skipped() -> None:
+    """The access code of a peer belongs to the extension behind it.
+
+    The dialplan dials the peer 00607, the extension that was dialled is
+    the 307 - the call is internal.
+    """
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _config(Path(tmp))
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [
+                DetectionRow(channel="00607", crmid=406797983, extension="307"),
+            ]
+            store = RowStore()
+            service.store = store  # type: ignore[assignment]
+
+            async def event(**headers):
+                await service.on_event(service.manager, Message(headers))
+
+            await event(
+                Event="Newchannel",
+                Channel="SIP/00993-00003370",
+                CallerIDNum="78126454050",
+                Uniqueid="1796821039.24873",
+                Linkedid="1796821039.24873",
+            )
+            await event(
+                Event="Newchannel",
+                Channel="SIP/00607-00003371",
+                CallerIDNum="74955892709",
+                Uniqueid="1796821039.24874",
+                Linkedid="1796821039.24873",
+            )
+            # the dialplan dials the peer without the number
+            await event(
+                Event="DialBegin",
+                Channel="SIP/00993-00003370",
+                DestChannel="SIP/00607-00003371",
+                CallerIDNum="78126454050",
+                DestCallerIDNum="74955892709",
+                DialString="00607",
+            )
+            await event(
+                Event="Hangup",
+                Channel="SIP/00607-00003371",
+                Cause="16",
+            )
+            if service._tasks:
+                await asyncio.gather(*list(service._tasks), return_exceptions=True)
+
+            assert store.rows == [], store.rows
+            audit = Path(cfg.audit_log).read_text(encoding="utf-8").strip()
+            record = json.loads(audit)
+            assert record["skipped"] is True, record
+
+    asyncio.run(scenario())
+    print("ok  a call to an access code is skipped")
+
+
+def test_a_call_out_of_an_extension_is_not_skipped() -> None:
+    """An extension that calls out is a customer call.
+
+    The number that was dialled is an external one: the call belongs into
+    the calls table and is uploaded.
+    """
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _config(Path(tmp))
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [
+                DetectionRow(channel="1010", crmid=406797983, extension="307"),
+            ]
+            store = RowStore()
+            service.store = store  # type: ignore[assignment]
+
+            async def event(**headers):
+                await service.on_event(service.manager, Message(headers))
+
+            await event(
+                Event="Newchannel",
+                Channel="SIP/1010-00002080",
+                CallerIDNum="78126007007",
+                Uniqueid="1796327280.15258",
+                Linkedid="1796327280.15258",
+            )
+            await event(
+                Event="Newchannel",
+                Channel="SIP/sev_porno-00002081",
+                CallerIDNum="89110840162",
+                Uniqueid="1796327280.15259",
+                Linkedid="1796327280.15258",
+            )
+            await event(
+                Event="DialBegin",
+                Channel="SIP/1010-00002080",
+                DestChannel="SIP/sev_porno-00002081",
+                CallerIDNum="8126007007",
+                DestCallerIDNum="89110840162",
+                DialString="sev_porno/89110840162",
+            )
+            await event(
+                Event="Hangup",
+                Channel="SIP/1010-00002080",
+                Cause="16",
+            )
+            if service._tasks:
+                await asyncio.gather(*list(service._tasks), return_exceptions=True)
+
+            assert len(store.rows) == 1, store.rows
+            assert store.rows[0][0] == "SIP/1010-00002080", store.rows
+
+            audit = Path(cfg.audit_log).read_text(encoding="utf-8").strip()
+            record = json.loads(audit)
+            assert record["skipped"] is False, record
+
+    asyncio.run(scenario())
+    print("ok  a call out of an extension is not skipped")
+
+
+def test_an_inbound_call_to_an_extension_is_not_skipped() -> None:
+    """A customer that calls one of our extensions is a customer call.
+
+    The number that was dialled is one of ours, but the call comes from the
+    network: it is not an internal call and it is stored.
+    """
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _config(Path(tmp))
+            cfg.detection.network_channel_patterns = ("SIP/isp*",)
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [
+                DetectionRow(channel="00607", crmid=406797983, extension="307"),
+            ]
+            store = RowStore()
+            service.store = store  # type: ignore[assignment]
+
+            async def event(**headers):
+                await service.on_event(service.manager, Message(headers))
+
+            await event(
+                Event="Newchannel",
+                Channel="SIP/isp0-0000363b",
+                CallerIDNum="89110840162",
+                Uniqueid="1796400063.25626",
+                Linkedid="1796400063.25626",
+            )
+            await event(
+                Event="Newchannel",
+                Channel="SIP/00607-0000363c",
+                CallerIDNum="78126007007",
+                Uniqueid="1796400063.25627",
+                Linkedid="1796400063.25626",
+            )
+            await event(
+                Event="DialBegin",
+                Channel="SIP/isp0-0000363b",
+                DestChannel="SIP/00607-0000363c",
+                CallerIDNum="89110840162",
+                DestCallerIDNum="78126007007",
+                DialString="00607/307",
+            )
+            await event(
+                Event="Hangup",
+                Channel="SIP/00607-0000363c",
+                Cause="16",
+            )
+            if service._tasks:
+                await asyncio.gather(*list(service._tasks), return_exceptions=True)
+
+            assert len(store.rows) == 1, store.rows
+            audit = Path(cfg.audit_log).read_text(encoding="utf-8").strip()
+            record = json.loads(audit)
+            assert record["skipped"] is False, record
+            assert record["direction"] == "IN", record
+
+    asyncio.run(scenario())
+    print("ok  an inbound call to an extension is not skipped")
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     test_raw_to_wav()
@@ -3521,6 +3778,10 @@ def main() -> int:
     test_a_call_that_starts_while_another_one_ends_is_detected()
     test_the_row_is_written_when_the_direction_cannot_be_resolved()
     test_the_cdr_event_closes_a_call_whose_hangup_was_lost()
+    test_a_call_between_two_extensions_is_skipped()
+    test_a_call_to_an_access_code_is_skipped()
+    test_a_call_out_of_an_extension_is_not_skipped()
+    test_an_inbound_call_to_an_extension_is_not_skipped()
     print("\nall smoke tests passed")
     return 0
 

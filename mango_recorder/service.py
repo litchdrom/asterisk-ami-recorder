@@ -31,7 +31,7 @@ from typing import Dict, List, Optional, Set, Tuple
 from panoramisk import Manager
 
 from . import audio
-from .calls import STATUS_PENDING, STATUS_SKIPPED, CallStore
+from .calls import STATUS_PENDING, CallStore
 from .config import AppConfig
 from .detection import (
     DetectionTable,
@@ -581,6 +581,10 @@ class RecorderService:
         connected = _header_any(
             message, "DestCallerIDNum", "ConnectedLineNum"
         )
+        # The number that was dialled.  Asterisk puts it into the
+        # DialString of the event: "1010" for Dial(SIP/1010) and
+        # "sev_porno/89110840162" for Dial(SIP/sev_porno/89110840162).
+        dialstring = _clean(_header(message, "DialString"))
         sub_event = _header(message, "SubEvent") or _header(message, "DialStatus")
         # the edge itself is only remembered once
         is_begin = event in ("Dial", "DialBegin")
@@ -590,7 +594,9 @@ class RecorderService:
         # that leg (it is only the middle of the call).
         if source and destination:
             if is_begin:
-                self.dial_edges.append((source, destination, caller, connected))
+                self.dial_edges.append(
+                    (source, destination, caller, connected, dialstring)
+                )
             self.leg_direction[source] = ("OUT", f"dial:{sub_event or 'Begin'}")
             self.leg_direction[destination] = ("IN", f"dial:{sub_event or 'Begin'}")
 
@@ -1232,7 +1238,13 @@ class RecorderService:
                     "%s is skipped: %s", session.channel, session.skip_reason
                 )
                 session.errors.append(session.skip_reason)
-                await self._store_call(session, meta, "", "", leg, STATUS_SKIPPED)
+                # An internal call is not a customer call: it does not
+                # belong into the calls table.  The audit log keeps it.
+                self.log.info(
+                    "%s is an internal call - it is not written into the calls "
+                    "table and not uploaded",
+                    session.channel,
+                )
                 return
 
             if not leg.files:
@@ -1564,7 +1576,7 @@ class RecorderService:
         """The legs that dialled this leg."""
 
         parents = set()
-        for source, destination, _caller, _connected in self.dial_edges:
+        for source, destination, _caller, _connected, _dialstring in self.dial_edges:
             if self._leg(destination) == leg:
                 parents.add(self._leg(source))
         return parents
@@ -1692,10 +1704,89 @@ class RecorderService:
             return terminal
         # The channel that placed the call: the far end of that edge is the
         # number that was dialled (DestCallerIDNum of the dial event).
-        for source, _destination, _caller, connected in self.dial_edges:
+        for source, _destination, _caller, connected, _dialstring in self.dial_edges:
             if self._leg(source) == self._leg(session.channel) and connected:
                 return connected
         return session.connected_line or ""
+
+    def _dialled_extension(self, session: CallSession) -> str:
+        """The extension that was dialled to reach the described channel.
+
+        The ``DialString`` of the Dial event carries the number that was
+        dialled: ``1010`` for ``Dial(SIP/1010)`` and ``89110840162`` for
+        ``Dial(SIP/sev_porno/89110840162)``.  When that number is the access
+        code of the channel itself, the extension behind the code is the
+        number that was dialled: the peer ``00607`` belongs to the
+        extension ``307``.
+        """
+
+        channel = self._leg(session.channel)
+        for source, destination, _caller, _connected, dialstring in reversed(
+            self.dial_edges
+        ):
+            if not dialstring:
+                continue
+            if (
+                self._leg(destination) != channel
+                and self._leg(source) != channel
+            ):
+                continue
+            number = dialstring.rsplit("/", 1)[-1].strip()
+            if not number.isdigit():
+                continue
+            if number == (channel_number(session.channel) or ""):
+                # the access code of the channel: the extension behind it
+                row = self.table.match(session.channel)
+                extension = (getattr(row, "extension", "") or "").strip()
+                if extension:
+                    return extension
+            return number
+        return ""
+
+    def _is_our_extension(self, number: str) -> bool:
+        """The number is one of the extensions of the PBX.
+
+        The detection table knows them: the ``extension`` column of a row is
+        the extension of the employee behind the channel.  The numbering
+        plan knows them too.
+        """
+
+        if not number:
+            return False
+        ranges = parse_number_ranges(self.cfg.detection.extension_number_ranges)
+        if ranges and number_in_ranges(number, ranges):
+            return True
+        for row in self.table.rows:
+            extension = (getattr(row, "extension", "") or "").strip()
+            if extension and extension == number:
+                return True
+        return False
+
+    def _internal_call(self, session: CallSession) -> Optional[Tuple[str, str]]:
+        """The call goes from one of our extensions to another one.
+
+        The employee called a colleague: the call is internal, it is never
+        uploaded and it does not belong into the calls table.
+        """
+
+        origin = session.origin or self._find_origin(session)
+        if not origin:
+            return None
+        # The call must come from one of our extensions.  A trunk that
+        # dials one of our extensions is a customer call, not an internal
+        # one.
+        if self._classify_origin(origin) != "extension":
+            return None
+        dialled = self._dialled_extension(session)
+        if not dialled or not self._is_our_extension(dialled):
+            return None
+        session.skip = True
+        session.skip_reason = (
+            f"internal call: the dialled number {dialled} is one of our extensions"
+        )
+        # the number that was dialled is the far end of the call
+        session.to_number = dialled
+        return "IN", "ami:origin:internal:internal"
 
     def _peer_decision(self, session: CallSession) -> Optional[Tuple[str, str]]:
         """The direction of a call whose first channel is an extension peer.
@@ -1743,6 +1834,13 @@ class RecorderService:
                 if kind == "network":
                     return "IN", "ami:origin:network"
                 if kind == "extension":
+                    # The call comes from one of our extensions.  When the
+                    # number that was dialled is one of ours as well, the
+                    # employee called a colleague: an internal call, which
+                    # is never uploaded.
+                    internal = self._internal_call(session)
+                    if internal:
+                        return internal
                     return "OUT", "ami:origin:internal"
                 if kind == "peer":
                     decision = self._peer_decision(session)
@@ -1755,6 +1853,12 @@ class RecorderService:
                     )
                 # unknown: the dial rule below decides
 
+        # A call between two of our extensions is internal, whatever the rule
+        # that decided the direction.
+        internal = self._internal_call(session)
+        if internal:
+            return internal
+
         if session.dial_direction:
             return session.dial_direction, session.dial_direction_source
 
@@ -1763,9 +1867,11 @@ class RecorderService:
     def _terminal_connected(self, session: CallSession) -> Optional[str]:
         """The connected line of the far end of the call."""
 
-        with_outgoing = {self._leg(source) for source, _, _, _ in self.dial_edges}
+        with_outgoing = {
+            self._leg(source) for source, _, _, _, _ in self.dial_edges
+        }
         terminal = None
-        for _source, destination, _caller, connected in self.dial_edges:
+        for _source, destination, _caller, connected, _dialstring in self.dial_edges:
             if self._leg(destination) in with_outgoing:
                 continue
             if self._leg(destination) == self._leg(session.channel):

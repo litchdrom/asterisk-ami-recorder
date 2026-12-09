@@ -376,11 +376,19 @@ detection:
 | a peer (`SIP/00607`) | 7 or 10 digits | `OUT` — the employee called out |
 | a peer (`SIP/00607`) | 3 or 4 digits | an internal call — **skipped**, not uploaded |
 | a trunk (`SIP/isp0`) | any | `IN` — the call came from the network |
+| an extension (`SIP/307`) | one of our own extensions | an internal call — **skipped**, not uploaded |
 | an extension (`SIP/307`) | any | `OUT` — the employee called |
 
 An internal call is detected and recorded, but it is never sent to MANGO:
-the recording files are deleted, the row in the calls table gets the status
-`skipped`, and the audit log says `"skipped": true`.
+the recording files are deleted, **nothing is written into the calls table**,
+and the audit log says `"skipped": true`.
+
+The number that was dialled is the `DialString` of the `Dial` event —
+`Dial(SIP/1010)` gives `1010`, `Dial(SIP/sev_porno/89110840162)` gives
+`sev_porno/89110840162`. When the dialplan dials the **access code** of a
+peer (`Dial(SIP/00607)`), the extension behind that code is the number that
+was dialled — the peer `00607` belongs to the extension `307`, so a call from
+`00993` to `307` is internal.
 
 The `direction_source` of the audit record tells which rule decided:
 
@@ -388,6 +396,7 @@ The `direction_source` of the audit record tells which rule decided:
 |---|---|
 | `ami:origin:network` | the first channel is a trunk → `IN` |
 | `ami:origin:internal` | the first channel is an extension → `OUT` |
+| `ami:origin:internal:internal` | the first channel is an extension and the dialled number is one of ours → skipped |
 | `ami:origin:peer:outbound` | the first channel is a peer, the dialled number is long → `OUT` |
 | `ami:origin:peer:internal` | the first channel is a peer, the dialled number is short → skipped |
 
@@ -593,9 +602,11 @@ The table is optional: if it does not exist, the recorder logs a warning once
 and keeps working with the JSONL audit log only (`calls.enabled: false` turns
 it off).
 
-**Every detected leg gets a row** — the row is written *before* the recording
-is looked for. A call whose files cannot be found therefore does not vanish:
-the row stays with the status `failed` and the `error` column says why.
+**Every detected customer call gets a row** — the row is written *before* the
+recording is looked for. A call whose files cannot be found therefore does not
+vanish: the row stays with the status `failed` and the `error` column says why.
+An **internal call** (an employee calling a colleague) is not a customer call:
+it is not written into this table at all, it is only in the audit log.
 
 **The row does not depend on the order of the teardown.** Asterisk tears a
 call down in two different ways, and the recorder writes the row in both:
