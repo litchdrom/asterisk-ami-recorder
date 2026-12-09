@@ -3812,6 +3812,68 @@ def test_the_peer_decision_uses_the_dialled_number() -> None:
     print("ok  the peer decision uses the dialled number")
 
 
+def test_an_internal_call_to_a_channel_with_letters_is_skipped() -> None:
+    """An access code with letters is an access code all the same.
+
+    The dialplan dials the channel 307a, the extension behind it is the
+    307 - the call is internal.
+    """
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _config(Path(tmp))
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [
+                DetectionRow(channel="00607", crmid=406797983, extension="307"),
+                DetectionRow(channel="307a", crmid=406797983, extension="307"),
+            ]
+            store = RowStore()
+            service.store = store  # type: ignore[assignment]
+
+            async def event(**headers):
+                await service.on_event(service.manager, Message(headers))
+
+            await event(
+                Event="Newchannel",
+                Channel="SIP/00993-00003370",
+                CallerIDNum="78126454050",
+                Uniqueid="1796821039.24873",
+                Linkedid="1796821039.24873",
+            )
+            await event(
+                Event="Newchannel",
+                Channel="SIP/307a-00003372",
+                CallerIDNum="74955892709",
+                Uniqueid="1796821039.24874",
+                Linkedid="1796821039.24873",
+            )
+            await event(
+                Event="DialBegin",
+                Channel="SIP/00993-00003370",
+                DestChannel="SIP/307a-00003372",
+                CallerIDNum="78126454050",
+                DestCallerIDNum="74955892709",
+                DialString="307a",
+            )
+            await event(
+                Event="Hangup",
+                Channel="SIP/307a-00003372",
+                Cause="16",
+            )
+            if service._tasks:
+                await asyncio.gather(*list(service._tasks), return_exceptions=True)
+
+            assert store.rows == [], store.rows
+            audit = Path(cfg.audit_log).read_text(encoding="utf-8").strip()
+            record = json.loads(audit)
+            assert record["skipped"] is True, record
+            assert record["to"] == "307", record
+
+    asyncio.run(scenario())
+    print("ok  an internal call to a channel with letters is skipped")
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     test_raw_to_wav()
@@ -3879,6 +3941,7 @@ def main() -> int:
     test_an_inbound_call_to_an_extension_is_not_skipped()
     test_a_channel_with_a_letter_in_its_name_is_detected()
     test_the_peer_decision_uses_the_dialled_number()
+    test_an_internal_call_to_a_channel_with_letters_is_skipped()
     print("\nall smoke tests passed")
     return 0
 

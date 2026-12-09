@@ -36,6 +36,7 @@ from .config import AppConfig
 from .detection import (
     DetectionTable,
     base_channel,
+    channel_extension,
     channel_number,
     number_in_ranges,
     parse_number_ranges,
@@ -1742,9 +1743,10 @@ class RecorderService:
             ):
                 continue
             number = dialstring.rsplit("/", 1)[-1].strip()
-            if not number.isdigit():
+            if not number.isdigit() and number != channel_extension(session.channel):
+                # neither a number nor the name of the channel
                 continue
-            if number == (channel_number(session.channel) or ""):
+            if number == (channel_extension(session.channel) or ""):
                 # the access code of the channel: the extension behind it
                 row = self.table.match(session.channel)
                 extension = (getattr(row, "extension", "") or "").strip()
