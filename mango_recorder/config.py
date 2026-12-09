@@ -195,7 +195,8 @@ class RecordingConfig:
     # Sample rate of the interleaved .raw file (MixMonitor writes 8 kHz linear).
     raw_sample_rate: int = 8000
     # "answered" starts the recording when the channel reaches state Up,
-    # "created" starts it as soon as the channel appears.
+    # "created" starts it as soon as the channel appears, "bridged" starts
+    # it when the channel joins a bridge.
     start_on: str = "answered"
     # Extra MixMonitor options, e.g. "b" (only while bridged) or "p" (beep).
     # They may be written with commas here ("b,S"), but they are sent to
@@ -367,17 +368,20 @@ class AppConfig:
             raise ConfigError("mango.member_channel must be 'auto', '1' or '-1'")
         if self.recording.mode not in ("split", "interleave"):
             raise ConfigError("recording.mode must be 'split' or 'interleave'")
-        if self.recording.start_on not in ("answered", "created"):
-            raise ConfigError("recording.start_on must be 'answered' or 'created'")
+        if self.recording.start_on not in ("answered", "created", "bridged"):
+            raise ConfigError(
+                "recording.start_on must be 'answered', 'created' or 'bridged'"
+            )
         if self.recording.stereo_order not in ("rx_tx", "tx_rx"):
             raise ConfigError("recording.stereo_order must be 'rx_tx' or 'tx_rx'")
         if not self.calls.table.strip():
             raise ConfigError("calls.table is required")
         if self.detection.default_direction.upper() not in ("IN", "OUT"):
             raise ConfigError("detection.default_direction must be 'IN' or 'OUT'")
-        if self.detection.direction_rule not in ("origin", "dial", "channel"):
+        if self.detection.direction_rule not in ("origin", "dial", "channel", "linkedid"):
             raise ConfigError(
-                "detection.direction_rule must be 'origin', 'dial' or 'channel'"
+                "detection.direction_rule must be 'origin', 'dial', 'channel' "
+                "or 'linkedid'"
             )
 
 

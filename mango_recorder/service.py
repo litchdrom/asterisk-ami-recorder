@@ -349,6 +349,9 @@ class RecorderService:
         # bridge id -> the channels that are in it (the newer Asterisk names
         # the bridge and lets the channels join one by one)
         self.bridges: Dict[str, Set[str]] = {}
+        # The channels of every call, in the order they appeared, grouped
+        # by the linkedid: the first one is the leg the call came from.
+        self.call_legs: Dict[str, List[str]] = {}
         # The directory Asterisk writes the recordings into.
         self.monitored_dir: str = ""
         self._tasks: set = set()
@@ -504,11 +507,31 @@ class RecorderService:
             if value:
                 info[key] = value
 
+    def _remember_call_leg(self, channel: str, linkedid: str) -> None:
+        """The channels of a call, in the order in which they appeared.
+
+        The first channel of a call is the leg the call came from: a
+        network channel means the call came in from the network, any
+        other channel means the employee placed the call.  The linkedid
+        is what connects the channels of one call.
+        """
+
+        if not linkedid:
+            return
+        legs = self.call_legs.setdefault(linkedid, [])
+        if channel not in legs:
+            legs.append(channel)
+        if len(self.call_legs) > 512:
+            # the calls of yesterday are forgotten
+            for key in list(self.call_legs)[:128]:
+                self.call_legs.pop(key, None)
+
     def _on_new_channel(self, message) -> None:
         channel = _header(message, "Channel")
         if not channel:
             return
         self._remember_channel(channel, message)
+        self._remember_call_leg(channel, _clean(_header(message, "Linkedid")))
         self._update_local_peers()
 
         row = self.table.match(channel)
@@ -563,9 +586,11 @@ class RecorderService:
         state = _header(message, "ChannelState")
         desc = _header(message, "ChannelStateDesc").lower()
         if state == "4" or desc == "up":
-            # The recorder is attached right away: a call that ends in the
-            # same moment must not be lost.
-            await self._start_recording(session)
+            if self.cfg.recording.start_on != "bridged":
+                # The recorder is attached right away: a call that ends in
+                # the same moment must not be lost.  With the "bridged"
+                # rule the recorder waits for the bridge instead.
+                await self._start_recording(session)
 
     async def _on_dial(self, message, event: str = "Dial") -> None:
         """A dial edge of the PBX.
@@ -622,7 +647,9 @@ class RecorderService:
                     session.from_number or "?",
                     session.to_number or "?",
                 )
-            if sub_event.lower() == "answer":
+            if sub_event.lower() == "answer" and (
+                self.cfg.recording.start_on != "bridged"
+            ):
                 await self._start_recording(session)
 
     async def _on_bridge(self, event: str, message) -> None:
@@ -1909,12 +1936,63 @@ class RecorderService:
             return "IN", "ami:channel:internal"
         return role, "ami:channel:role"
 
+    def _linkedid_decision(self, session: CallSession) -> Optional[Tuple[str, str]]:
+        """The direction and the kind of a call, decided by its channels.
+
+        The linkedid connects the channels of one call.  The first of them
+        is the leg the call came from: a network channel means the call
+        came in from the network, any other channel means the employee
+        placed the call.  The far end says whether the call left the PBX:
+        a network channel means it did, any other channel means the call
+        stayed inside - an internal call, which is never uploaded.
+
+        No Dial event is needed for it.
+        """
+
+        legs = self.call_legs.get(session.linkedid) or []
+        if not legs:
+            return None
+        first = legs[0]
+        far = ""
+        for leg in legs:
+            if leg == session.channel:
+                continue
+            if leg.lower().startswith("local/"):
+                # the middle of the call, not its far end
+                continue
+            far = leg
+            break
+
+        if far and self._looks_like_network(far) is not True:
+            # the call did not leave the PBX: it is an internal call
+            session.skip = True
+            session.skip_reason = (
+                f"internal call: the far end {far} is not a network channel"
+            )
+            return "IN", "ami:linkedid:internal"
+
+        if self._looks_like_network(first) is True:
+            return "IN", "ami:linkedid:network"
+        return "OUT", "ami:linkedid:extension"
+
     def _resolve_direction(self, session: CallSession) -> Tuple[str, str]:
         """Return (direction, source) for the call."""
 
         row_direction = getattr(session.row, "direction", None)
         if row_direction:
             return row_direction, "db"
+
+        if self.cfg.detection.direction_rule == "linkedid":
+            decision = self._linkedid_decision(session)
+            if decision:
+                return decision
+            self.log.warning(
+                "the channels of %s do not say where the call came from: "
+                "using %s",
+                session.channel,
+                self.cfg.detection.default_direction.upper(),
+            )
+            return self.cfg.detection.default_direction.upper(), "default"
 
         if self.cfg.detection.direction_rule == "channel":
             decision = self._channel_decision(session)

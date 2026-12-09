@@ -435,6 +435,39 @@ as internal**, so a call to another PBX that is not a trunk of yours would be
 skipped. Declare your trunks in `network_channel_patterns` (or in
 `network_contexts`) and the rule is exact.
 
+#### The linkedid rule: the channels of a call, no Dial event
+
+`detection.direction_rule: "linkedid"` decides with the **channels of the call**
+and nothing else — no `Dial` event is needed, so a lost or delayed `DialBegin`
+cannot turn an inbound call into an outbound one:
+
+| what | how |
+|---|---|
+| the channels of one call | the Asterisk `linkedid` connects them |
+| the leg the call came from | the **first** channel of the call: a network channel → `IN`, any other channel → `OUT` |
+| whether the call left the PBX | the **far end** of the call: a network channel → it left, any other channel → the call stayed inside → internal → skipped |
+| the recording starts | when the monitored channel joins the bridge (`recording.start_on: "bridged"`) |
+
+```yaml
+recording:
+  start_on: "bridged"                     # answered | created | bridged
+detection:
+  direction_rule: "linkedid"
+  network_channel_patterns: ["SIP/sev*"]  # your trunks
+```
+
+For the three calls of your PBX — the trunk `SIP/sev_porno`, your channels
+`00607` and `307a`, the extension `00993`:
+
+| call | first channel | far end | result |
+|---|---|---|---|
+| the employee calls out | `SIP/00607` | `SIP/sev_porno` (a trunk) | `OUT` — stored and uploaded |
+| a customer calls in | `SIP/sev_porno` (a trunk) | `SIP/00607` | `IN` — stored and uploaded |
+| an employee calls a colleague | `SIP/00993` | `SIP/00993` (not a trunk) | internal — skipped |
+
+The `direction_source` of the audit record says which rule decided:
+`ami:linkedid:network`, `ami:linkedid:extension` and `ami:linkedid:internal`.
+
 If the described channel of such a call is the trunk leg itself
 (`SIP/00607`), put a pattern for it into `detectionm` and set the
 `direction` column of that row, or use the `dial` rule

@@ -63,6 +63,10 @@ detection:
   #             a far end that is not a network channel means an internal
   #             call (skipped, never uploaded).  No number and no extension
   #             column are needed for this rule.
+  #   linkedid-> the channels of the call decide, without any Dial event:
+  #             the first channel of the call (the linkedid connects them)
+  #             says where the call came from, the far end says whether it
+  #             left the PBX.
   direction_rule: "origin"
   network_channel_patterns:                        # your trunks / PSTN endpoints
     - "SIP/isp*"                                   # SIP/isp0 ... SIP/isp40
@@ -114,7 +118,7 @@ recording:
   search_spool: false
   mode: "split"                                    # split (r/t -> stereo wav) | interleave (D -> raw)
   raw_sample_rate: 8000                            # only used by mode: interleave
-  start_on: "answered"                             # answered | created
+  start_on: "answered"                             # answered | created | bridged
   # Extra options for the MixMonitor action, e.g. "b" (only while bridged),
   # "p" (beep) or "S" (silence between the two streams).  They may be
   # written with commas here, but they are sent to Asterisk WITHOUT commas:

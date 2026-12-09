@@ -3980,6 +3980,139 @@ def test_the_pure_channel_rule() -> None:
     print("ok  the pure channel rule")
 
 
+def test_the_linkedid_rule() -> None:
+    """The channels of a call decide, without a single Dial event.
+
+    The linkedid connects the channels of one call: the first of them is
+    the leg the call came from, the far end says whether the call left
+    the PBX.  The recorder starts when the monitored channel joins the
+    bridge.
+    """
+
+    async def scenario() -> None:
+        async def run(legs, monitored, expect_rows, expect_direction, expect_skipped):
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg = _config(Path(tmp))
+                cfg.detection.direction_rule = "linkedid"
+                cfg.detection.network_channel_patterns = ("SIP/sev*",)
+                cfg.recording.start_on = "bridged"
+                service = RecorderService(cfg, LOG)
+                service.manager = FakeManager()
+                service.table.rows = [
+                    DetectionRow(channel="00607", crmid=406797983, extension="307"),
+                    DetectionRow(channel="307a", crmid=406797983, extension="307"),
+                ]
+                store = RowStore()
+                service.store = store  # type: ignore[assignment]
+
+                async def event(**headers):
+                    await service.on_event(service.manager, Message(headers))
+
+                for headers in legs:
+                    await event(**headers)
+                    await asyncio.sleep(0.01)
+
+                # the answer of the monitored channel
+                await event(
+                    Event="Newstate", Channel=monitored, ChannelState="6"
+                )
+                await asyncio.sleep(0.01)
+
+                # the recorder waits for the bridge
+                monitors = [
+                    item
+                    for item in service.manager.actions
+                    if item["Action"] == "MixMonitor"
+                ]
+                assert not monitors, "the recorder must wait for the bridge"
+
+                bridge = "726f23ab-1fd5-498f-9338-02e94c2ce1ec"
+                await event(
+                    Event="BridgeCreate", Uniqueid=bridge, BridgeUniqueid=bridge
+                )
+                for leg in legs:
+                    await event(
+                        Event="BridgeEnter",
+                        Channel=leg["Channel"],
+                        Uniqueid=bridge,
+                        BridgeUniqueid=bridge,
+                        Linkedid=leg.get("Linkedid", ""),
+                    )
+                await asyncio.sleep(0.01)
+                monitors = [
+                    item
+                    for item in service.manager.actions
+                    if item["Action"] == "MixMonitor"
+                ]
+                assert len(monitors) == 1, service.manager.actions
+
+                await event(
+                    Event="Hangup",
+                    Channel=monitored,
+                    Cause="16",
+                )
+                await asyncio.sleep(0.05)
+                if service._tasks:
+                    await asyncio.gather(
+                        *list(service._tasks), return_exceptions=True
+                    )
+
+                audit = Path(cfg.audit_log)
+                record = {}
+                if audit.exists():
+                    record = json.loads(audit.read_text(encoding="utf-8").strip())
+                assert len(store.rows) == expect_rows, (store.rows, record)
+                if record:
+                    assert record["direction"] == expect_direction, record
+                    assert record["skipped"] is expect_skipped, record
+                return record
+
+        LID = "1796327280.15258"
+
+        # the employee calls out: the first channel of the call is not a
+        # network channel -> OUT
+        await run(
+            [
+                dict(Event="Newchannel", Channel="SIP/00607-00002080",
+                     CallerIDNum="78126007007", Uniqueid=LID + ".1",
+                     Linkedid=LID),
+                dict(Event="Newchannel", Channel="SIP/sev_porno-00002081",
+                     CallerIDNum="89110840162", Uniqueid=LID + ".2",
+                     Linkedid=LID),
+            ],
+            "SIP/00607-00002080", 1, "OUT", False,
+        )
+
+        # a customer calls in: the first channel of the call is a trunk -> IN
+        await run(
+            [
+                dict(Event="Newchannel", Channel="SIP/sev_porno-0000363b",
+                     CallerIDNum="89110840162", Uniqueid="1796400063.25626",
+                     Linkedid="1796400063.25626"),
+                dict(Event="Newchannel", Channel="SIP/00607-0000363c",
+                     CallerIDNum="78126007007", Uniqueid="1796400063.25627",
+                     Linkedid="1796400063.25626"),
+            ],
+            "SIP/00607-0000363c", 1, "IN", False,
+        )
+
+        # an employee calls a colleague: the far end is not a trunk -> internal
+        await run(
+            [
+                dict(Event="Newchannel", Channel="SIP/00993-00003370",
+                     CallerIDNum="78126454050", Uniqueid="1796821039.24873",
+                     Linkedid="1796821039.24873"),
+                dict(Event="Newchannel", Channel="SIP/00607-00003371",
+                     CallerIDNum="74955892709", Uniqueid="1796821039.24874",
+                     Linkedid="1796821039.24873"),
+            ],
+            "SIP/00607-00003371", 0, "IN", True,
+        )
+
+    asyncio.run(scenario())
+    print("ok  the linkedid rule")
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     test_raw_to_wav()
@@ -4049,6 +4182,7 @@ def main() -> int:
     test_the_peer_decision_uses_the_dialled_number()
     test_an_internal_call_to_a_channel_with_letters_is_skipped()
     test_the_pure_channel_rule()
+    test_the_linkedid_rule()
     print("\nall smoke tests passed")
     return 0
 
