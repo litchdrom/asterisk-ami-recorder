@@ -274,6 +274,9 @@ class CallLeg:
     file_paths: Dict[str, Path] = field(default_factory=dict)
     wav_path: Optional[str] = None
     recording: bool = False
+    # What went wrong with **this** leg.  The errors of the legs are kept
+    # apart: the record of a leg must not show the errors of another one.
+    errors: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -770,6 +773,25 @@ class RecorderService:
                 session.started_at = None
                 session.stopped_at = None
                 session.recording = False
+                session.errors = []
+            elif session.stopped_at:
+                # The bridge was left before (the channel was unbridged and
+                # is bridged again): the previous leg is over, this is a new
+                # one.  The stop of the previous leg must not stop the
+                # recorder of the new one - the guard of _start_recording
+                # would refuse it ("session.stopped_at").
+                self.log.info(
+                    "the channel %s is bridged again: leg %d begins",
+                    session.channel,
+                    session.leg + 1,
+                )
+                session.leg += 1
+                session.files = {}
+                session.file_paths = {}
+                session.started_at = None
+                session.stopped_at = None
+                session.recording = False
+                session.errors = []
             session.bridge_key = key
             await self._start_recording(session)
             return
@@ -806,6 +828,8 @@ class RecorderService:
             files=dict(session.files),
             wav_path=session.wav_path,
             recording=session.recording,
+            # the errors that happened up to now belong to this leg
+            errors=list(session.errors),
         )
 
     async def _send_action(self, action: Dict[str, str]):
@@ -1257,7 +1281,7 @@ class RecorderService:
                 self.log.exception(
                     "cannot resolve the direction of %s", session.channel
                 )
-                session.errors.append(f"direction: {exc}")
+                leg.errors.append(f"direction: {exc}")
                 direction = self.cfg.detection.default_direction.upper()
                 source = "default"
             session.direction = direction
@@ -1270,7 +1294,7 @@ class RecorderService:
                 self.log.info(
                     "%s is skipped: %s", session.channel, session.skip_reason
                 )
-                session.errors.append(session.skip_reason)
+                leg.errors.append(session.skip_reason)
                 # An internal call is not a customer call: it does not
                 # belong into the calls table.  The audit log keeps it.
                 self.log.info(
@@ -1307,7 +1331,7 @@ class RecorderService:
                     self.cfg.recording.wait_for_file_seconds,
                 )
                 self._log_missing_files(session, leg)
-                session.errors.append("recording files not ready")
+                leg.errors.append("recording files not ready")
                 await asyncio.to_thread(
                     self.store.finish,
                     call_id,
@@ -1343,7 +1367,7 @@ class RecorderService:
                     result.error,
                     result.http_status,
                 )
-                session.errors.append(f"upload: {result.error}")
+                leg.errors.append(f"upload: {result.error}")
                 keep_wav = self.cfg.recording.keep_failed_files
                 if keep_wav:
                     self.log.info(
@@ -1352,7 +1376,9 @@ class RecorderService:
             await asyncio.to_thread(self.store.finish, call_id, result)
         except Exception as exc:
             self.log.exception("error while finalizing %s", session.channel)
-            session.errors.append(f"finalize: {exc}")
+            # the type of the exception is written too: an exception without
+            # a message ("finalize: ") does not say anything.
+            leg.errors.append(f"finalize: {type(exc).__name__}: {exc}")
             if call_id:
                 await asyncio.to_thread(self.store.finish, call_id, result, str(exc))
         finally:
@@ -1377,6 +1403,8 @@ class RecorderService:
             session.stopped_at = None
             session.recording = False
             session.starting = False
+            # the errors of the closed leg do not belong to the next one
+            session.errors = []
 
     # ------------------------------------------------------- the recordings
 
@@ -2149,7 +2177,10 @@ class RecorderService:
             return self._build_meta(session, leg)
         except Exception as exc:
             self.log.exception("cannot build the meta of %s", session.channel)
-            session.errors.append(f"meta: {exc}")
+            if leg is not None:
+                leg.errors.append(f"meta: {exc}")
+            else:
+                session.errors.append(f"meta: {exc}")
             started = leg.started_at if leg is not None else session.started_at
             return CallMeta(
                 crmid=session.row.crmid,
@@ -2183,18 +2214,22 @@ class RecorderService:
         wav_path: Optional[Path],
         keep_wav: bool = False,
     ) -> None:
-        """Remove the recording files (debug mode keeps them)."""
+        """Remove the recording files (debug mode keeps them).
+
+        Both the files that were found and the files that are expected are
+        removed: a leg that failed before the files were looked up must not
+        leave anything behind, or the recording directory grows without
+        bound.
+        """
 
         if self.cfg.recording.keep_files:
             self.log.info("debug mode: keeping the files of %s", session.channel)
             return
 
-        targets = list(leg.file_paths.values())
-        if not targets:
-            # the files were never looked up (the call was skipped): they
-            # are removed where the recorder expects them
-            directory = Path(self.cfg.recording.directory)
-            targets = [directory / name for name in leg.files.values()]
+        directory = Path(self.cfg.recording.directory)
+        targets: List[Path] = list(leg.file_paths.values())
+        for name in leg.files.values():
+            targets.append(directory / name)
         if wav_path is not None and not keep_wav:
             targets.append(wav_path)
         for target in targets:
@@ -2257,7 +2292,7 @@ class RecorderService:
                 "http_status": result.http_status if result else 0,
                 "error": result.error if result else "not uploaded",
             },
-            "errors": session.errors,
+            "errors": leg.errors,
         }
 
         path = Path(self.cfg.audit_log)

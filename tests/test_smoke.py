@@ -1784,6 +1784,157 @@ def test_transfer_makes_two_legs() -> None:
     print("ok  transfer makes two legs")
 
 
+def test_a_leg_that_is_bridged_again_is_recorded() -> None:
+    """The second leg of a call must be recorded, whatever the order of the
+    bridge events of Asterisk.
+
+    Asterisk does not always send the events of a transfer in the same
+    order: the channel can leave the old bridge **before** it joins the new
+    one.  The stop of the previous leg must not stop the recorder of the
+    next one - otherwise the second leg of the call is never recorded and
+    never uploaded.
+    """
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            cfg = _config(directory)
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [DetectionRow(channel="PJSIP/7001", crmid=11)]
+            store = RowStore()
+            service.store = store  # type: ignore[assignment]
+
+            uploads = []
+
+            def fake_upload(path, meta=None, payload=None, json_body=None):
+                uploads.append(Path(path).name)
+                return UploadResult(ok=True, result_code=1000, request_id=1)
+
+            service.mango.upload = fake_upload  # type: ignore[assignment]
+
+            def write_files(action) -> None:
+                options = action["Options"]
+                rx = options.split("r(")[1].split(")")[0]
+                tx = options.split("t(")[1].split(")")[0]
+                for name, values in ((rx, [1, 2, 3, 4]), (tx, [10, 20, 30, 40])):
+                    with wave.open(str(directory / name), "wb") as handle:
+                        handle.setnchannels(1)
+                        handle.setsampwidth(2)
+                        handle.setframerate(8000)
+                        handle.writeframes(
+                            b"".join(struct.pack("<h", value) for value in values)
+                        )
+
+            async def event(**fields) -> None:
+                await service.on_event(
+                    service.manager, Message({"Event": fields.pop("event"), **fields})
+                )
+                if service._tasks:
+                    await asyncio.gather(
+                        *list(service._tasks), return_exceptions=True
+                    )
+
+            await event(
+                event="Newchannel",
+                Channel="PJSIP/7001-00000001",
+                CallerIDNum="7001",
+                ConnectedLineNum="375291234567",
+                Uniqueid="1699999999.7",
+                Linkedid="1699999999.7",
+            )
+            await event(
+                event="Newstate", Channel="PJSIP/7001-00000001", ChannelState="4"
+            )
+            assert len(service.manager.actions) == 1
+            write_files(service.manager.actions[0])
+
+            # the first bridge
+            await event(
+                event="Bridge",
+                Bridgestate="Link",
+                Channel1="PJSIP/7001-00000001",
+                Channel2="SIP/trunk-00000003",
+                Uniqueid2="1699999999.3",
+            )
+            # the bridge ends before the channel is bridged again: this is
+            # the order Asterisk sends when the call is transferred
+            await event(
+                event="Bridge",
+                Bridgestate="Unlink",
+                Channel1="PJSIP/7001-00000001",
+                Channel2="SIP/trunk-00000003",
+                Uniqueid2="1699999999.3",
+            )
+            assert len(uploads) == 1, uploads
+
+            # the channel is bridged again: the second leg must be recorded
+            await event(
+                event="Bridge",
+                Bridgestate="Link",
+                Channel1="PJSIP/7001-00000001",
+                Channel2="SIP/other-00000004",
+                Uniqueid2="1699999999.4",
+            )
+            actions = service.manager.actions
+            monitors = [a for a in actions if a["Action"] == "MixMonitor"]
+            assert len(monitors) == 2, actions
+            assert "_2-rx.wav" in monitors[1]["Options"], monitors[1]
+            write_files(monitors[1])
+
+            # the second bridge ends: the second leg is uploaded
+            await event(
+                event="Bridge",
+                Bridgestate="Unlink",
+                Channel1="PJSIP/7001-00000001",
+                Channel2="SIP/other-00000004",
+                Uniqueid2="1699999999.4",
+            )
+            assert len(uploads) == 2, uploads
+
+            # one record per leg
+            assert len(store.rows) == 2, store.rows
+            assert store.rows[0][3] == 1, store.rows[0]
+            assert store.rows[1][3] == 2, store.rows[1]
+
+    asyncio.run(scenario())
+    print("ok  a leg that is bridged again is recorded")
+
+
+def test_the_files_of_a_failed_leg_are_removed() -> None:
+    """A leg that fails must not leave its files behind.
+
+    The recording directory is on the disk of the PBX: every leftover is a
+    megabyte that nobody will ever look at again.
+    """
+
+    from mango_recorder.service import CallLeg, CallSession
+
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        cfg = _config(directory)
+        service = RecorderService(cfg, LOG)
+
+        # the files of Asterisk are there, but the leg never found them
+        rx = directory / "mango_11_16999999997-rx.wav"
+        tx = directory / "mango_11_16999999997-tx.wav"
+        for path in (rx, tx):
+            path.write_bytes(b"RIFF")
+
+        session = CallSession(
+            channel="PJSIP/7001-00000001",
+            row=object(),
+            created_at=datetime.now(timezone.utc),
+        )
+        leg = CallLeg(index=1, files={"rx": rx.name, "tx": tx.name})
+        service._cleanup(session, leg, None)
+
+        assert not rx.exists(), rx
+        assert not tx.exists(), tx
+
+    print("ok  the files of a failed leg are removed")
+
+
 def test_error_keeps_the_body() -> None:
     """The body of the answer is the real reason - it must not be swallowed."""
 
@@ -4269,6 +4420,8 @@ def main() -> int:
     test_peer_decision_table()
     test_internal_call_is_skipped()
     test_transfer_makes_two_legs()
+    test_a_leg_that_is_bridged_again_is_recorded()
+    test_the_files_of_a_failed_leg_are_removed()
     test_mango_signature()
     test_multipart_signature_roundtrip()
     test_users_parsing()

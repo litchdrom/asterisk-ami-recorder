@@ -524,6 +524,13 @@ WARNING the recording files of SIP/1010-00002074 are not there: mango_406797983_
 WARNING   /var/spool/asterisk/monitor/dan: 3 file(s): mango_406797983_632170215240-rx.wav.wav, …
 ```
 
+**The recording directory is emptied again.** The two mono files of a leg and
+the stereo WAV that was merged from them are deleted when the leg is done —
+also when the leg failed, so that a call that could not be uploaded does not
+fill the disk of the PBX. The only files that stay are the stereo WAVs of the
+uploads that failed (`recording.keep_failed_files`): they are uploaded again
+later.
+
 ### The recorder is stopped before the channel is gone
 
 Asterisk destroys a channel a few milliseconds after the bridge is left. A
@@ -607,6 +614,15 @@ it, and otherwise by the peer channel with its uniqueid — so a transfer is
 detected on every version. The `Unlink` of the **old** bridge is ignored when
 a new one has already been formed, which is what happens in an attended
 transfer.
+
+**The order of the bridge events does not matter.** Asterisk does not always
+send the events of a transfer in the same order: the channel can leave the
+old bridge **before** it joins the new one. The second leg is recorded in both
+cases — the stop of the previous leg must not stop the recorder of the next
+one.
+
+Every leg has its own errors: the record of a leg in the audit log shows only
+what went wrong with **that** leg.
 
 `recording.split_on_transfer: false` turns it off: the recording then runs
 through the transfer and the call stays one record.
