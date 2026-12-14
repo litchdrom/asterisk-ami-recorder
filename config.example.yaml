@@ -144,9 +144,12 @@ recording:
   # A transfer breaks the bridge and forms a new one.  With this on, every
   # leg of the call is recorded, uploaded and stored on its own; with it off
   # the recording runs through the transfer.
+  # Turn it off when the PBX transfers with two Local channels (Asterisk
+  # swaps them to connect the ends of the call): the call is then one record
+  # and one upload.
   split_on_transfer: true
   min_duration_seconds: 1.0                        # shorter calls are not uploaded
-  filename_prefix: "mango"                         # -> mango_<crmid>_<uniqueid>.wav
+  filename_prefix: "mango"                         # -> mango_<crmid>_<uniqueid>_<linkedid>.wav
   max_upload_bytes: 104857600                      # MANGO rejects more than 100 MB
 
 mango:

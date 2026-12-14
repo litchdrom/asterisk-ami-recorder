@@ -4146,6 +4146,10 @@ def test_the_linkedid_rule() -> None:
                 cfg = _config(Path(tmp))
                 cfg.detection.direction_rule = "linkedid"
                 cfg.detection.network_channel_patterns = ("SIP/sev*",)
+                # the numbering plan of the PBX: 101-599 are the extensions,
+                # 00401-00999 are their peers
+                cfg.detection.extension_number_ranges = ("101-599",)
+                cfg.detection.peer_number_ranges = ("00401-00999",)
                 cfg.recording.start_on = "bridged"
                 service = RecorderService(cfg, LOG)
                 service.manager = FakeManager()
@@ -4406,6 +4410,249 @@ def test_the_timestamps_are_the_local_time() -> None:
     print("ok  the timestamps are the local time")
 
 
+def test_the_file_name_carries_the_linkedid() -> None:
+    """The name of a file must be found again in the log of Asterisk.
+
+    The name carries the uniqueid **and** the linkedid of the call: the
+    linkedid is what connects the channels of one call, so it is the id that
+    is searched for in the events of Asterisk.
+    """
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            cfg = _config(directory)
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [DetectionRow(channel="PJSIP/7001", crmid=11)]
+
+            await service.on_event(
+                service.manager,
+                Message(
+                    {
+                        "Event": "Newchannel",
+                        "Channel": "PJSIP/7001-00000001",
+                        "CallerIDNum": "7001",
+                        "Uniqueid": "1797241094.19578",
+                        "Linkedid": "1797241076.19570",
+                    }
+                ),
+            )
+            await service.on_event(
+                service.manager,
+                Message(
+                    {
+                        "Event": "Newstate",
+                        "Channel": "PJSIP/7001-00000001",
+                        "ChannelState": "4",
+                        "ChannelStateDesc": "Up",
+                    }
+                ),
+            )
+            await asyncio.sleep(0)
+
+            options = service.manager.actions[0]["Options"]
+            assert "mango_11_724109419578_724107619570-rx.wav" in options, options
+            assert "mango_11_724109419578_724107619570-tx.wav" in options, options
+            # the name must stay short enough for Asterisk and for MANGO
+            name = Path(options.split("r(")[1].split(")")[0]).name
+            assert len(name) <= 64, name
+            assert name == "mango_11_724109419578_724107619570-rx.wav", name
+
+            # a call without a linkedid keeps the old name
+            await service.on_event(
+                service.manager,
+                Message(
+                    {
+                        "Event": "Newchannel",
+                        "Channel": "PJSIP/7001-00000002",
+                        "CallerIDNum": "7002",
+                        "Uniqueid": "1699999999.7",
+                    }
+                ),
+            )
+            await service.on_event(
+                service.manager,
+                Message(
+                    {
+                        "Event": "Newstate",
+                        "Channel": "PJSIP/7001-00000002",
+                        "ChannelState": "4",
+                        "ChannelStateDesc": "Up",
+                    }
+                ),
+            )
+            await asyncio.sleep(0)
+            options = service.manager.actions[1]["Options"]
+            assert "mango_11_16999999997-rx.wav" in options, options
+
+    asyncio.run(scenario())
+    print("ok  the file name carries the linkedid")
+
+
+def test_the_local_channels_do_not_confuse_the_call() -> None:
+    """The Local channels of a transfer are the middle of the call.
+
+    Asterisk makes two Local channels and swaps them to connect the ends
+    of a transferred call.  They are neither the origin nor the far end of
+    the call, and a channel that only appears in the dialplan must not
+    turn a call to a trunk into an internal one.
+    """
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _config(Path(tmp))
+            cfg.detection.direction_rule = "linkedid"
+            cfg.detection.network_channel_patterns = ("SIP/sev*",)
+            cfg.recording.start_on = "bridged"
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [
+                DetectionRow(channel="00607", crmid=406797983, extension="307"),
+            ]
+            store = RowStore()
+            service.store = store  # type: ignore[assignment]
+
+            async def event(**headers):
+                await service.on_event(service.manager, Message(headers))
+
+            LID = "1797241076.19570"
+            trunk = dict(
+                Event="Newchannel", Channel="SIP/sev_porno-00002881",
+                CallerIDNum="89110840162", Uniqueid=LID + ".1", Linkedid=LID,
+            )
+            ours = dict(
+                Event="Newchannel", Channel="SIP/00607-00002888",
+                CallerIDNum="78126007007", Uniqueid=LID + ".2", Linkedid=LID,
+            )
+            # the transfer: two Local channels ...
+            local1 = dict(
+                Event="Newchannel", Channel="Local/8001@tech-00002889",
+                CallerIDNum="78126007007", Uniqueid=LID + ".3", Linkedid=LID,
+            )
+            local2 = dict(
+                Event="Newchannel", Channel="Local/8001@tech-00002890",
+                CallerIDNum="78126007007", Uniqueid=LID + ".4", Linkedid=LID,
+            )
+            # ... and an employee of the dialplan who is not in the table
+            stranger = dict(
+                Event="Newchannel", Channel="SIP/00993-00002891",
+                CallerIDNum="78126454050", Uniqueid=LID + ".5", Linkedid=LID,
+            )
+
+            for headers in (trunk, ours, local1, local2, stranger):
+                await event(**headers)
+            await asyncio.sleep(0.02)
+
+            session = service.sessions["SIP/00607-00002888"]
+            direction, source = service._resolve_direction(session)
+            assert direction == "IN", (direction, source)
+            assert source == "ami:linkedid:network", source
+            assert session.skip is False, session.skip_reason
+
+            # the same, but the employee of the dialplan comes first: the
+            # call is still not an internal one
+            service.call_legs[LID] = [
+                "SIP/00993-00002891",
+                "SIP/sev_porno-00002881",
+                "SIP/00687-00002888",
+            ]
+            direction, source = service._resolve_direction(session)
+            assert source != "ami:linkedid:internal", source
+            assert session.skip is False, session.skip_reason
+
+    asyncio.run(scenario())
+    print("ok  the local channels do not confuse the call")
+
+
+def test_a_local_channel_does_not_split_the_leg() -> None:
+    """A Local channel is the middle of the call, not a leg boundary.
+
+    The recording of a call runs through the transfer: the channel of the
+    detection table is recorded from the beginning to the end of the call,
+    and the call is uploaded as one record.
+    """
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _config(Path(tmp))
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [DetectionRow(channel="00607", crmid=406797983)]
+
+            async def event(**fields) -> None:
+                await service.on_event(
+                    service.manager, Message({"Event": fields.pop("event"), **fields})
+                )
+                if service._tasks:
+                    await asyncio.gather(
+                        *list(service._tasks), return_exceptions=True
+                    )
+
+            await event(
+                event="Newchannel",
+                Channel="SIP/00607-00000001",
+                CallerIDNum="78126007007",
+                Uniqueid="1797241094.19578",
+                Linkedid="1797241076.19570",
+            )
+            await event(
+                event="Newstate", Channel="SIP/00607-00000001", ChannelState="4"
+            )
+
+            def monitors() -> int:
+                return len(
+                    [
+                        item
+                        for item in service.manager.actions
+                        if item["Action"] == "MixMonitor"
+                    ]
+                )
+
+            assert monitors() == 1, service.manager.actions
+
+            # the first bridge: the trunk
+            await event(
+                event="Bridge",
+                Bridgestate="Link",
+                Channel1="SIP/00607-00000001",
+                Channel2="SIP/sev_porno-00000003",
+                Uniqueid2="1699999999.3",
+            )
+            assert monitors() == 1, service.manager.actions
+
+            # the transfer: the channel is bridged with a Local channel
+            await event(
+                event="Bridge",
+                Bridgestate="Link",
+                Channel1="SIP/00607-00000001",
+                Channel2="Local/8001@tech-00000004",
+                Uniqueid2="1699999999.4",
+            )
+            # no new recording: the Local channel is the middle of the call
+            assert monitors() == 1, service.manager.actions
+
+            # the Local channel leaves: the leg goes on
+            await event(
+                event="Bridge",
+                Bridgestate="Unlink",
+                Channel1="SIP/00607-00000001",
+                Channel2="Local/8001@tech-00000004",
+                Uniqueid2="1699999999.4",
+            )
+            assert monitors() == 1, service.manager.actions
+            # the recorder was not stopped: the recording runs on
+            stops = [
+                item
+                for item in service.manager.actions
+                if item["Action"] == "StopMixMonitor"
+            ]
+            assert not stops, service.manager.actions
+
+    asyncio.run(scenario())
+    print("ok  a local channel does not split the leg")
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     test_raw_to_wav()
@@ -4478,6 +4725,9 @@ def main() -> int:
     test_an_internal_call_to_a_channel_with_letters_is_skipped()
     test_the_pure_channel_rule()
     test_the_linkedid_rule()
+    test_the_local_channels_do_not_confuse_the_call()
+    test_a_local_channel_does_not_split_the_leg()
+    test_the_file_name_carries_the_linkedid()
     test_the_timestamps_are_the_local_time()
     print("\nall smoke tests passed")
     return 0

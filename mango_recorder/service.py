@@ -323,6 +323,9 @@ class CallSession:
     # transfer starts a new leg.
     leg: int = 1
     bridge_key: str = ""
+    # The peer of the current leg: the channel the monitored channel is
+    # bridged with.
+    leg_peer: str = ""
     legs: List[CallLeg] = field(default_factory=list)
     # The legs that are already uploaded.  The bridge can end and the
     # channel hang up in the same moment: the leg must not be uploaded
@@ -566,7 +569,9 @@ class RecorderService:
             account_code=_header(message, "AccountCode"),
             context=_header(message, "Context"),
             exten=_header(message, "Exten"),
-            linkedid=_header(message, "Linkedid"),
+            # the linkedid is taken from this event, but it may also have
+            # come with an earlier one (the name of the files carries it)
+            linkedid=_header(message, "Linkedid") or info.get("linkedid", ""),
         )
         self.sessions[channel] = session
         self.log.info(
@@ -729,11 +734,14 @@ class RecorderService:
             return
 
         if event == "BridgeLeave":
+            # the other channel of the bridge: it is the peer of the
+            # channel that leaves it
+            peer = next((item for item in channels if item != channel), "")
             channels.discard(channel)
             session = self.sessions.get(channel)
             if session is None:
                 return
-            await self._bridge_leg(session, "", key, "unlink")
+            await self._bridge_leg(session, peer, key, "unlink")
 
     async def _bridge_leg(
         self, session: CallSession, peer: str, key: str, state: str
@@ -743,16 +751,27 @@ class RecorderService:
         A transfer breaks the bridge and forms a new one - that is a new
         leg, a new recording and a new record.
 
+        **Only a peer we care about ends a leg**: a channel of the
+        detection table (an employee) or a channel of the network (a
+        trunk).  The Local channels of a transfer (Asterisk makes two of
+        them and swaps them to connect the ends of a call) are the middle
+        of the call: they are neither a leg boundary nor a peer.
+
         The recorder is stopped here, while the channel still exists: the
         AMI action is sent right away, not in a task, because Asterisk
         destroys the channel a few milliseconds after the bridge is left.
         """
+
+        # the peer of the current leg: it is the channel the monitored
+        # channel is bridged with
+        far = peer or session.leg_peer
 
         if state == "link":
             if (
                 self.cfg.recording.split_on_transfer
                 and session.bridge_key
                 and session.bridge_key != key
+                and self._is_real_peer(far)
             ):
                 # a transfer: the current leg ends, a new one begins
                 self.log.info(
@@ -779,7 +798,9 @@ class RecorderService:
                 # is bridged again): the previous leg is over, this is a new
                 # one.  The stop of the previous leg must not stop the
                 # recorder of the new one - the guard of _start_recording
-                # would refuse it ("session.stopped_at").
+                # would refuse it ("session.stopped_at").  The recorder is
+                # attached again even when the new peer is a Local channel:
+                # the channel is in the table, the call must be recorded.
                 self.log.info(
                     "the channel %s is bridged again: leg %d begins",
                     session.channel,
@@ -793,6 +814,9 @@ class RecorderService:
                 session.recording = False
                 session.errors = []
             session.bridge_key = key
+            # the peer of the current bridge: it is needed when the bridge
+            # is left and the event does not name the other channel
+            session.leg_peer = far
             await self._start_recording(session)
             return
 
@@ -801,6 +825,16 @@ class RecorderService:
                 # the bridge of an older leg - not ours
                 return
             if not self.cfg.recording.split_on_transfer:
+                return
+            if far and not self._is_real_peer(far):
+                # the middle of the call (the Local channels of a
+                # transfer): the leg goes on, the recording is not stopped
+                self.log.info(
+                    "the channel %s leaves the bridge of %s: the leg goes on",
+                    session.channel,
+                    far,
+                )
+                session.bridge_key = ""
                 return
             session.stopped_at = session.stopped_at or _utcnow()
             # The channel is still alive here: stopping the recorder now
@@ -1083,17 +1117,37 @@ class RecorderService:
         return ""
 
     def _base_name(self, session: CallSession, leg_index: Optional[int] = None) -> str:
+        """The name of the files of a leg.
+
+        The name carries the ids of the call, so that a file is found again
+        in the log of Asterisk with a search for the id of the call::
+
+            mango_<crmid>_<uniqueid>_<linkedid>[_<leg>]
+
+        The ids are shortened to their last 12 digits (the dot of
+        ``1797241094.19578`` is dropped): the beginning of a uniqueid and of
+        a linkedid is the same when they belong to the same call.
+        """
+
         unique = _SAFE_NAME.sub("", session.uniqueid or "")
         if not unique:
             unique = uuid.uuid4().hex[:12]
         unique = unique[-12:]
+        linked = _SAFE_NAME.sub("", session.linkedid or "")[-12:]
         prefix = _SAFE_NAME.sub("", self.cfg.recording.filename_prefix) or "mango"
-        base = f"{prefix}_{session.row.crmid}_{unique}"
         index = session.leg if leg_index is None else leg_index
-        if index > 1:
-            # the second leg of a transferred call needs its own name
-            base = f"{base}_{index}"
-        return base[:56]
+        # the second leg of a transferred call needs its own name
+        suffix = f"_{index}" if index > 1 else ""
+
+        head = f"{prefix}_{session.row.crmid}_{unique}"
+        if not linked:
+            return (head + suffix)[:56]
+        # the linkedid is the part that is cut when the name would be too
+        # long - the uniqueid and the leg must always be there
+        room = 56 - len(head) - len(suffix) - 1
+        if room < 4:
+            return (head + suffix)[:56]
+        return f"{head}_{linked[:room]}{suffix}"
 
     async def _start_recording(self, session: CallSession) -> None:
         """Attach a MixMonitor recorder to the running channel."""
@@ -1834,6 +1888,29 @@ class RecorderService:
                 return True
         return False
 
+    def _is_our_channel(self, channel: str) -> bool:
+        """True when the channel belongs to one of our extensions.
+
+        The detection table knows them (a row of the table is a channel of
+        ours), the numbering plan knows them (the ranges of the extensions
+        and of their peers).
+
+        A channel that is neither is the middle of the call - it must not
+        decide whether the call left the PBX.
+        """
+
+        if not channel:
+            return False
+        if self.table.match(channel) is not None:
+            return True
+        number = channel_number(channel)
+        if not number:
+            return False
+        if self._is_our_extension(number):
+            return True
+        peers = parse_number_ranges(self.cfg.detection.peer_number_ranges)
+        return bool(peers) and number_in_ranges(number, peers)
+
     def _internal_call(self, session: CallSession) -> Optional[Tuple[str, str]]:
         """The call goes from one of our extensions to another one.
 
@@ -1942,6 +2019,19 @@ class RecorderService:
                         return True
         return None
 
+    @staticmethod
+    def _is_real_peer(channel: str) -> bool:
+        """True when the channel is the other end of the call.
+
+        A Local channel is not: Asterisk makes two of them and swaps them
+        to connect the ends of a transferred call - they are the middle of
+        the call, not its far end.
+        """
+
+        if not channel:
+            return False
+        return not channel.lower().startswith("local/")
+
     def _channel_decision(self, session: CallSession) -> Optional[Tuple[str, str]]:
         """The direction and the kind of a call, decided by the channels.
 
@@ -1976,8 +2066,15 @@ class RecorderService:
         is the leg the call came from: a network channel means the call
         came in from the network, any other channel means the employee
         placed the call.  The far end says whether the call left the PBX:
-        a network channel means it did, any other channel means the call
-        stayed inside - an internal call, which is never uploaded.
+        a network channel means it did, a channel of the detection table
+        means the call stayed inside - an internal call, which is never
+        uploaded.
+
+        **Only the channels we care about count**: the ones of the
+        detection table and the ones of the network.  The Local channels
+        of a transfer are the middle of the call, and a channel that only
+        appears in the dialplan must not turn a call to a trunk into an
+        internal one.
 
         No Dial event is needed for it.
         """
@@ -1985,26 +2082,43 @@ class RecorderService:
         legs = self.call_legs.get(session.linkedid) or []
         if not legs:
             return None
-        first = legs[0]
-        far = ""
-        for leg in legs:
+        # the Local channels are the middle of a call, never its ends
+        ends = [leg for leg in legs if not leg.lower().startswith("local/")]
+        if not ends:
+            return None
+
+        # where the call came from: the first channel of the call
+        origin = ends[0]
+
+        # the far end: a trunk means the call left the PBX, a channel of
+        # ours means it stayed inside.  Every other channel is the middle
+        # of the call and is ignored.
+        network = ""
+        internal = ""
+        for leg in ends:
             if leg == session.channel:
                 continue
-            if leg.lower().startswith("local/"):
-                # the middle of the call, not its far end
-                continue
-            far = leg
-            break
+            if self._looks_like_network(leg) is True:
+                network = leg
+                break
+            if not internal and self._is_our_channel(leg):
+                internal = leg
 
-        if far and self._looks_like_network(far) is not True:
+        if network:
+            # the call left the PBX
+            if self._looks_like_network(origin) is True:
+                return "IN", "ami:linkedid:network"
+            return "OUT", "ami:linkedid:extension"
+
+        if internal:
             # the call did not leave the PBX: it is an internal call
             session.skip = True
             session.skip_reason = (
-                f"internal call: the far end {far} is not a network channel"
+                f"internal call: the far end {internal} is not a network channel"
             )
             return "IN", "ami:linkedid:internal"
 
-        if self._looks_like_network(first) is True:
+        if self._looks_like_network(origin) is True:
             return "IN", "ami:linkedid:network"
         return "OUT", "ami:linkedid:extension"
 

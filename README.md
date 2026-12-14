@@ -446,8 +446,22 @@ cannot turn an inbound call into an outbound one:
 |---|---|
 | the channels of one call | the Asterisk `linkedid` connects them |
 | the leg the call came from | the **first** channel of the call: a network channel → `IN`, any other channel → `OUT` |
-| whether the call left the PBX | the **far end** of the call: a network channel → it left, any other channel → the call stayed inside → internal → skipped |
+| whether the call left the PBX | the **far end** of the call: a network channel → it left, a channel of ours → the call stayed inside → internal → skipped |
 | the recording starts | when the monitored channel joins the bridge (`recording.start_on: "bridged"`) |
+
+**Only the channels we care about count**: the channels of the detection table
+and the channels of the network (the trunks). Everything else is the middle of
+the call and is ignored:
+
+* the **Local channels** of a transfer — Asterisk makes two of them and swaps
+  them to connect the ends of a transferred call. They are neither the origin
+  nor the far end of the call;
+* a channel that **only appears in the dialplan** — an employee the recorder
+  does not know. It must not turn a call to a trunk into an internal call.
+
+A trunk always wins: when the call has a trunk among its channels, it left
+the PBX, whatever else the dialplan did with it. A call that stays inside the
+PBX (the far end is an extension of yours) is internal and is never uploaded.
 
 ```yaml
 recording:
@@ -485,7 +499,31 @@ looked for there — the monitored directory of the PBX is never searched:
 ```
 Action: MixMonitor
 Channel: SIP/1010-00002074
-Options: r(/var/spool/asterisk/monitor/dan/mango_406797983_632170215240-rx.wav)t(/var/spool/asterisk/monitor/dan/mango_406797983_632170215240-tx.wav)i(MANGO_MIXMONITOR_ID)
+Options: r(/var/spool/asterisk/monitor/dan/mango_406797983_632170215240_632170123456-rx.wav)t(/var/spool/asterisk/monitor/dan/mango_406797983_632170215240_632170123456-tx.wav)i(MANGO_MIXMONITOR_ID)
+```
+
+**The name of a file carries the ids of the call.** It is built as
+
+```
+mango_<crmid>_<uniqueid>_<linkedid>[_<leg>].wav
+```
+
+| part | what it is |
+|---|---|
+| `mango` | `recording.filename_prefix` |
+| `406797983` | the `crmid` of the detection table |
+| `632170215240` | the last 12 digits of the **uniqueid** of the channel (`1797241094.19578`) |
+| `632170123456` | the last 12 digits of the **linkedid** of the call (`1797241032.19560`) — the id that connects the channels of one call |
+| `_2` | the leg, when the call was transferred |
+
+Both ids are shortened to their last 12 digits (the dot is dropped), because the
+beginning of a uniqueid and of a linkedid is the same when they belong to the
+same call. A file is therefore found again in the log of Asterisk with a
+search for the id of the call:
+
+```
+grep 1797241032.19560 /var/log/asterisk/ami.log   # the events of the call
+ls /var/spool/asterisk/monitor/dan/ | grep 632170123456   # its files
 ```
 
 **The options are not separated by commas.** Asterisk builds the arguments of
@@ -620,6 +658,23 @@ send the events of a transfer in the same order: the channel can leave the
 old bridge **before** it joins the new one. The second leg is recorded in both
 cases — the stop of the previous leg must not stop the recorder of the next
 one.
+
+**The Local channels are not a leg boundary.** A PBX that transfers with two
+Local channels (Asterisk swaps them to connect the ends of the call) does not
+really transfer: the monitored channel stays in the call. Such a bridge does
+not end the leg and does not start a new one — the recording of the channel
+runs through the transfer.
+
+For such a PBX, turn the split off, so that the whole call is **one** record
+and **one** upload:
+
+```yaml
+recording:
+  split_on_transfer: false
+```
+
+The channel of the detection table is then recorded from the beginning to the
+end of the call, also after a transfer.
 
 Every leg has its own errors: the record of a leg in the audit log shows only
 what went wrong with **that** leg.
@@ -771,10 +826,10 @@ asterisk -rx "core show channels"
 One audit line per leg:
 
 ```json
-{"ts":"2026-12-01T21:40:12+00:00","channel":"PJSIP/7001-00000002","peer":"PJSIP/trunk-00000001",
+{"ts":"2026-12-01T21:40:12+03:00","channel":"PJSIP/7001-00000002","peer":"PJSIP/trunk-00000001",
  "uniqueid":"1699999999.7","linkedid":"1699999999.7","leg":1,"crmid":1234,
  "direction":"OUT","direction_source":"ami:dial:Begin","from":"7001","to":"375291234567",
- "start_utc":"2026-12-01T21:39:58+00:00","stop_utc":"2026-12-01T21:40:11+00:00","duration_s":13.0,
+ "start":"2026-12-01T21:39:58+03:00","stop":"2026-12-01T21:40:11+03:00","duration_s":13.0,
  "stereo":{"order":"rx_tx","employee_side":"tx","member_channel":-1},
  "upload":{"ok":true,"result":1000,"request_id":174249520,"http_status":200,"error":null}}
 ```
@@ -897,7 +952,7 @@ it is sent as is instead of being calculated.
 
 * WAV, uncompressed; the script always sends a 16 bit PCM WAV
 * ≤ 100 MB, ≤ 30 min, ≥ 10 kB/s, ≥ 128 kbps (8 kHz stereo 16 bit = 256 kbps)
-* the file name is latin and ≤ 64 characters: `mango_<crmid>_<uniqueid>.wav`
+* the file name is latin and ≤ 64 characters: `mango_<crmid>_<uniqueid>_<linkedid>.wav`
 * the result code is evaluated: `1000` = accepted, `3103`/`3104`/`3109`/
   `3129`/`3300`/`5000`/`5008`/`5228` and HTTP 413 are reported as errors
 * a wrong signature is an authorisation error (HTTP 401/403 or a result code
