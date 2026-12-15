@@ -594,6 +594,52 @@ recording. The recorder therefore waits until the file does not grow any more
 *and* the sizes in its header match the file. A file that Asterisk never closed
 is reported as missing instead of being uploaded as an empty recording.
 
+### The log of one call
+
+Every step of a call is written to the log at the **INFO** level, so that the
+PBX shows what happened to a call and where it stopped. One call looks like
+this:
+
+```
+INFO  call detected on SIP/00687-00000042 (crmid=406843260, caller=89110840162, extension=307, kind=extension, linkedid=1797241032.19560)
+INFO  recording started on SIP/00687-00000042 (leg 1) -> mango_406843260_632170215240-rx.wav, mango_406843260_632170215240-tx.wav
+INFO  the channel SIP/00687-00000042 hangs up, stopping the recorder
+INFO  recording stopped on SIP/00687-00000042 (leg 1)
+INFO  the recording files of SIP/00687-00000042 (leg 1) are ready: rx=mango_406843260_632170215240-rx.wav (196K), tx=mango_406843260_632170215240-tx.wav (184K)
+INFO  stereo wav ready for SIP/00687-00000042 (leg 1): mango_406843260_632170215240_632170123456.wav (96000 frames, 6.00s, 8000 Hz, 375K)
+INFO  upload ok for SIP/00687-00000042 (leg 1, request_id=4242, result=1000, 375K)
+INFO  call #60 stored in detectionm_calls (pending, SIP/00687-00000042)
+INFO  the files of SIP/00687-00000042 (leg 1) are removed (3 file(s))
+```
+
+| step | the line |
+|---|---|
+| detection | `call detected on …` |
+| the recorder | `recording started on …` / `recording stopped on …` |
+| the files | `the recording files of … are ready` |
+| the conversion | `stereo wav ready for …` |
+| the upload | `upload ok for …` / `upload failed for …` |
+| the row | `call #… stored in …` |
+| the clean-up | `the files of … are removed` |
+
+The log goes to the standard output and to `log_file` (the file is opened at
+the start of the service, and the path is written into the log itself). The
+standard output is **line buffered**, so the lines appear in the journal of
+systemd right away.
+
+**A leg is closed when the recorder is known.** The `HangupRequest` of a
+channel often arrives while the `MixMonitor` action is still on its way to
+Asterisk. The leg is not closed then: the names of the files are only known
+when Asterisk answers, and the recorder has to be stopped — Asterisk writes
+the header of the WAV files only when the recorder is stopped. The recorder
+therefore waits for the answer of Asterisk, stops the recorder and writes the
+leg:
+
+```
+INFO  the leg 1 of SIP/00687-00000042 is closed as soon as the recorder has started
+INFO  recording stopped on SIP/00687-00000042 (leg 1)
+```
+
 ### A channel can carry more than one MixMonitor
 
 A PBX that records its calls in the dialplan runs a **MixMonitor application**

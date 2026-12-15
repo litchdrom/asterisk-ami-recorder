@@ -36,6 +36,14 @@ from .users import (
 
 
 def setup_logging(cfg: AppConfig) -> logging.Logger:
+    # The standard output of a service is a pipe (the journal of systemd,
+    # the output of nohup): without this the lines stay in the buffer of
+    # Python and appear much later - or never.
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except (AttributeError, OSError, ValueError):
+        pass
+
     handlers: List[logging.Handler] = [logging.StreamHandler(sys.stdout)]
     if cfg.log_file:
         path = Path(cfg.log_file)
@@ -45,13 +53,21 @@ def setup_logging(cfg: AppConfig) -> logging.Logger:
         except OSError as exc:
             print(f"cannot open the log file {path}: {exc}", file=sys.stderr)
 
+    level = getattr(logging, cfg.log_level.upper(), logging.INFO)
     logging.basicConfig(
-        level=getattr(logging, cfg.log_level.upper(), logging.INFO),
+        level=level,
         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
         handlers=handlers,
         force=True,
     )
-    return logging.getLogger("mango_recorder")
+    log = logging.getLogger("mango_recorder")
+    # Where the lines go: the log of a service that shows nothing is
+    # useless.
+    log.info("log level: %s", logging.getLevelName(level))
+    log.info(
+        "log file: %s", cfg.log_file or "- (the standard output only)"
+    )
+    return log
 
 
 def _check_database(cfg: AppConfig, log: logging.Logger) -> int:

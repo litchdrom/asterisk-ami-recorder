@@ -4653,6 +4653,241 @@ def test_a_local_channel_does_not_split_the_leg() -> None:
     print("ok  a local channel does not split the leg")
 
 
+def test_the_leg_waits_for_the_recorder_to_start() -> None:
+    """The leg of a call is closed when the recorder is known.
+
+    The HangupRequest of the channel arrives while the MixMonitor action
+    is still on its way to Asterisk.  The leg must not be closed then:
+    the names of the files are only known when the action is answered,
+    and the recorder has to be stopped - Asterisk writes the header of
+    the WAV files only when the recorder is stopped.
+    """
+
+    class LateManager(FakeManager):
+        """A manager whose MixMonitor answer takes a moment."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.release = asyncio.Event()
+
+        async def send_action(self, action):
+            self.actions.append(dict(action))
+            if action.get("Action") == "MixMonitor":
+                await self.release.wait()
+                return Message(
+                    {
+                        "Response": "Success",
+                        "Message": "Started monitoring",
+                        "MixMonitorID": "0x55f1a2b3c4d5",
+                    }
+                )
+            return Message({"Response": "Success", "Message": "Stopped"})
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            cfg = _config(directory)
+            cfg.recording.wait_for_file_seconds = 1
+            service = RecorderService(cfg, LOG)
+            manager = LateManager()
+            service.manager = manager
+            service.table.rows = [DetectionRow(channel="SIP/1010", crmid=11)]
+
+            rows = []
+
+            class FakeStore:
+                def create(
+                    self, session, meta, json_body, wav_file, status="pending", leg=None
+                ):
+                    rows.append((wav_file, leg))
+                    return 7
+
+                def finish(self, call_id, result=None, error=""):
+                    rows.append(("finished", error))
+
+            service.store = FakeStore()  # type: ignore[assignment]
+
+            async def event(**headers):
+                await service.on_event(service.manager, Message(headers))
+
+            await event(
+                Event="Newchannel",
+                Channel="SIP/1010-00000001",
+                CallerIDNum="1010",
+                Uniqueid="1699999999.7",
+                Linkedid="1699999999.7",
+            )
+            # the bridge: the recorder is attached to the channel
+            bridge = asyncio.ensure_future(
+                event(
+                    Event="BridgeEnter",
+                    Channel="SIP/1010-00000001",
+                    BridgeUniqueid="bridge-1",
+                )
+            )
+            await asyncio.sleep(0)
+            assert manager.actions[-1]["Action"] == "MixMonitor", manager.actions
+
+            # the channel hangs up while the action is on its way
+            await event(Event="HangupRequest", Channel="SIP/1010-00000001")
+            await asyncio.sleep(0)
+            # the leg is not closed yet: the recorder is not even known
+            assert not rows, rows
+            assert not any(
+                item["Action"] == "StopMixMonitor" for item in manager.actions
+            ), manager.actions
+
+            # Asterisk answers
+            manager.release.set()
+            await bridge
+            await asyncio.sleep(0)
+            if service._tasks:
+                await asyncio.gather(*list(service._tasks), return_exceptions=True)
+
+            # the recorder is stopped: Asterisk closes the WAV files
+            assert any(
+                item["Action"] == "StopMixMonitor" for item in manager.actions
+            ), manager.actions
+            # the leg knows the names of its files
+            assert rows, rows
+            wav_file, leg = rows[0]
+            assert wav_file.endswith(".wav"), rows
+            assert leg is not None and leg.files, rows
+
+    asyncio.run(scenario())
+    print("ok  the leg waits for the recorder to start")
+
+
+def test_the_files_of_a_leg_without_names_are_removed() -> None:
+    """A leg that was closed before the recorder was attached still has
+    files on the disk.
+
+    Asterisk has written them all the same: the recorder has to remove
+    them by their name, or the recording directory grows without bound.
+    The files of the next leg have another name and must not be touched.
+    """
+
+    from mango_recorder.service import CallLeg, CallSession
+
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        cfg = _config(directory)
+        service = RecorderService(cfg, LOG)
+
+        # the files of the first leg
+        rx = directory / "mango_11_16999999997-rx.wav"
+        tx = directory / "mango_11_16999999997-tx.wav"
+        merged = directory / "mango_11_16999999997.wav"
+        # the files of the next leg: they must not be touched
+        rx2 = directory / "mango_11_16999999997_2-rx.wav"
+        for path in (rx, tx, merged, rx2):
+            path.write_bytes(b"RIFF")
+
+        session = CallSession(
+            channel="PJSIP/7001-00000001",
+            row=DetectionRow(channel="PJSIP/7001", crmid=11),
+            created_at=datetime.now(timezone.utc),
+            uniqueid="1699999999.7",
+        )
+        # the leg does not know the names of its files
+        leg = CallLeg(index=1, files={})
+        service._cleanup(session, leg, None)
+
+        assert not rx.exists(), rx
+        assert not tx.exists(), tx
+        assert not merged.exists(), merged
+        assert rx2.exists(), rx2
+
+    print("ok  the files of a leg without names are removed")
+
+
+def test_the_chain_is_logged_at_info_level() -> None:
+    """The whole chain of a call is written to the log.
+
+    The recorder runs on the PBX: the log is the only way to see what
+    happened to a call.  Every step of the chain - the detection, the
+    recorder, the files, the conversion and the upload - has to be there.
+    """
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            cfg = _config(directory)
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [DetectionRow(channel="PJSIP/7001", crmid=11)]
+
+            def fake_upload(path, meta=None, payload=None, json_body=None):
+                return UploadResult(ok=True, result_code=1000, request_id=4242)
+
+            service.mango.upload = fake_upload  # type: ignore[assignment]
+
+            collector = LogCollector()
+            LOG.addHandler(collector)
+            try:
+
+                async def event(**headers):
+                    await service.on_event(service.manager, Message(headers))
+
+                await event(
+                    Event="Newchannel",
+                    Channel="PJSIP/7001-00000001",
+                    CallerIDNum="7001",
+                    Uniqueid="1699999999.7",
+                    Linkedid="1699999999.7",
+                )
+                await event(
+                    Event="Newstate",
+                    Channel="PJSIP/7001-00000001",
+                    ChannelState="4",
+                    ChannelStateDesc="Up",
+                )
+                await asyncio.sleep(0)
+
+                session = service.sessions["PJSIP/7001-00000001"]
+                base = service._base_name(session)
+
+                def write_mono(path: Path, values) -> None:
+                    with wave.open(str(path), "wb") as handle:
+                        handle.setnchannels(1)
+                        handle.setsampwidth(2)
+                        handle.setframerate(8000)
+                        handle.writeframes(
+                            b"".join(struct.pack("<h", v) for v in values)
+                        )
+
+                write_mono(directory / f"{base}-rx.wav", [1, 2, 3, 4, 5, 6, 7, 8])
+                write_mono(directory / f"{base}-tx.wav", [10, 20, 30, 40, 50, 60, 70, 80])
+
+                await event(
+                    Event="Hangup",
+                    Channel="PJSIP/7001-00000001",
+                    Cause="0",
+                )
+                if service._tasks:
+                    await asyncio.gather(*list(service._tasks), return_exceptions=True)
+            finally:
+                LOG.removeHandler(collector)
+
+            messages = collector.messages()
+            for needle in (
+                "call detected on PJSIP/7001-00000001",
+                "recording started on PJSIP/7001-00000001",
+                "recording stopped on PJSIP/7001-00000001",
+                "the recording files of PJSIP/7001-00000001",
+                "stereo wav ready for PJSIP/7001-00000001",
+                "upload ok for PJSIP/7001-00000001",
+                "the files of PJSIP/7001-00000001",
+            ):
+                assert any(needle in message for message in messages), (
+                    needle,
+                    messages,
+                )
+
+    asyncio.run(scenario())
+    print("ok  the chain is logged at info level")
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     test_raw_to_wav()
@@ -4729,6 +4964,9 @@ def main() -> int:
     test_a_local_channel_does_not_split_the_leg()
     test_the_file_name_carries_the_linkedid()
     test_the_timestamps_are_the_local_time()
+    test_the_leg_waits_for_the_recorder_to_start()
+    test_the_files_of_a_leg_without_names_are_removed()
+    test_the_chain_is_logged_at_info_level()
     print("\nall smoke tests passed")
     return 0
 
