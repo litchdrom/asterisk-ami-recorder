@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import struct
 import sys
@@ -4888,6 +4889,41 @@ def test_the_chain_is_logged_at_info_level() -> None:
     print("ok  the chain is logged at info level")
 
 
+def test_the_files_of_the_former_calls_are_removed_at_the_start() -> None:
+    """The recording directory of the PBX must not grow without bound.
+
+    A call whose recorder was not stopped leaves its files behind: they
+    are useless, because Asterisk never closed them.  The service removes
+    them when it starts - but only the ones of the recorder itself, and
+    only the ones of the former calls.
+    """
+
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        cfg = _config(directory)
+        service = RecorderService(cfg, LOG)
+
+        # a file of a former call
+        old = directory / "mango_11_16999999997-rx.wav"
+        old.write_bytes(b"RIFF")
+        old_time = service.started_at - 3600
+        os.utime(str(old), (old_time, old_time))
+        # a file of another program: it must not be touched
+        other = directory / "important.wav"
+        other.write_bytes(b"RIFF")
+        # the file of a call that is running now
+        fresh = directory / "mango_11_16999999998-rx.wav"
+        fresh.write_bytes(b"RIFF")
+
+        service._clean_stale_files()
+
+        assert not old.exists(), old
+        assert other.exists(), other
+        assert fresh.exists(), fresh
+
+    print("ok  the files of the former calls are removed at the start")
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     test_raw_to_wav()
@@ -4966,6 +5002,7 @@ def main() -> int:
     test_the_timestamps_are_the_local_time()
     test_the_leg_waits_for_the_recorder_to_start()
     test_the_files_of_a_leg_without_names_are_removed()
+    test_the_files_of_the_former_calls_are_removed_at_the_start()
     test_the_chain_is_logged_at_info_level()
     print("\nall smoke tests passed")
     return 0

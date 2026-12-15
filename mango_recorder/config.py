@@ -338,6 +338,13 @@ class RecordingConfig:
     # Calls shorter than this are not uploaded (silence / failed dials).
     min_duration_seconds: float = 1.0
     filename_prefix: str = "mango"
+    # Remove the files of the former calls when the service starts.  A call
+    # whose recorder was not stopped leaves its files behind: they are
+    # useless (Asterisk never closed them) and the recording directory
+    # grows without bound.  Only the files of the recorder itself are
+    # touched, and only the ones that are older than the start of the
+    # service.
+    cleanup_stale_files: bool = True
     # Maximum accepted upload size (MANGO rejects > 100 MB with HTTP 413).
     max_upload_bytes: int = 100 * 1024 * 1024
 

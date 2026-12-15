@@ -190,6 +190,7 @@ chmod 750 /var/spool/asterisk/monitor
 | `recording.request_mixmonitor_id` | `true` = ask Asterisk for the id of the recorder, so that only our MixMonitor is stopped |
 | `recording.stereo_order` | `rx_tx` → track 1 = what the described channel **hears**, track 2 = what it **says** |
 | `recording.keep_files` | **debug switch**: `true` keeps the WAV and the source files |
+| `recording.cleanup_stale_files` | `true` = the files of the former calls are removed when the service starts |
 | `mango.id_field` | `user_id` (subscriber id) or `member_id` (deprecated) |
 | `mango.employee_side` | which track holds the employee: `tx` (it speaks) or `rx` (it hears) |
 | `mango.member_channel` | `auto` (derived from `employee_side`), or `1` / `-1` |
@@ -568,6 +569,15 @@ also when the leg failed, so that a call that could not be uploaded does not
 fill the disk of the PBX. The only files that stay are the stereo WAVs of the
 uploads that failed (`recording.keep_failed_files`): they are uploaded again
 later.
+
+**The files of the former calls are removed at the start.** A call whose
+recorder was not stopped leaves its files behind: they are useless, because
+Asterisk never closed them, and the recording directory grows without bound.
+The service therefore removes them when it starts — only the files of the
+recorder itself (the ones that begin with `recording.filename_prefix`) and
+only the ones that are older than the start of the service, so that a call
+that is running now is never touched. Turn it off with
+`recording.cleanup_stale_files: false`.
 
 ### The recorder is stopped before the channel is gone
 

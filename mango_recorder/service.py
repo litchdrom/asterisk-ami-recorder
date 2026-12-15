@@ -388,6 +388,9 @@ class RecorderService:
         # The timezone the timestamps are written in: the local time of the
         # server, or the one of the configuration.
         self.tz = resolve_timezone(getattr(cfg, "timezone", ""), log)
+        # When the service was started: the files of the former calls are
+        # older than this.
+        self.started_at = time.time()
         self._tasks: set = set()
 
     # ------------------------------------------------------------- lifecycle
@@ -427,6 +430,7 @@ class RecorderService:
             self.log.error("cannot load the detection table: %s", exc)
 
         self._check_directories()
+        self._clean_stale_files()
 
         if self.cfg.calls.enabled:
             if await asyncio.to_thread(self.store.check):
@@ -1096,6 +1100,47 @@ class RecorderService:
         self._finish_leg(session)
 
     # -------------------------------------------------------------- recording
+
+    def _clean_stale_files(self) -> None:
+        """Remove the files of the calls that were recorded before.
+
+        A call whose recorder was not stopped leaves its files behind:
+        they are useless (Asterisk never closed them) and the recording
+        directory grows without bound.  Only the files of the recorder
+        itself are touched - they all begin with the prefix of the
+        configuration - and only the ones that are older than the start
+        of the service: a file of a call that is running now is kept.
+        """
+
+        if not self.cfg.recording.cleanup_stale_files:
+            return
+        prefix = _SAFE_NAME.sub("", self.cfg.recording.filename_prefix or "mango")
+        if not prefix:
+            return
+        removed = 0
+        for directory in self._recording_dirs():
+            try:
+                entries = sorted(directory.glob(prefix + "_*"))
+            except OSError as exc:
+                self.log.warning("cannot read %s: %s", directory, exc)
+                continue
+            for path in entries:
+                try:
+                    if not path.is_file():
+                        continue
+                    if path.stat().st_mtime >= self.started_at:
+                        # a file of a call that is running now
+                        continue
+                    path.unlink()
+                    removed += 1
+                except OSError as exc:
+                    self.log.warning("cannot delete %s: %s", path, exc)
+        if removed:
+            self.log.info(
+                "%d file(s) of the former calls are removed from the recording "
+                "directory",
+                removed,
+            )
 
     def _check_directories(self) -> None:
         """Tell where the recordings are written and where they are looked for.
