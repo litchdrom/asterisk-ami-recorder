@@ -764,22 +764,39 @@ leg is written: its recording is uploaded and its files are removed. A leg
 that is only thrown away would leave its files in the recording directory and
 its call would never reach MANGO.
 
-For such a PBX, turn the split off, so that the whole call is **one** record
-and **one** upload:
+**Every target channel of a transfer chain is recorded.** The recorder follows
+the *channels* of the detection table, not the call: every target channel that
+takes part in a call gets its own recording, and every bridge of that channel
+its own leg. A transfer chain can look like this:
+
+```
+11221212112 sip/eut  - calls to 00687   -- recorded, uploaded
+00687 transfer to 00605 -- not a target -- nothing (no target is on the bridge)
+00605 transfers 11221212112 sip/eut to 00608 -- recorded, uploaded
+```
+
+The bridge with 00605 produces nothing: there is no target channel on it, so
+there is no recorder for it. The customer side is recorded twice — once for
+00687 and once for 00608 — and each recording is uploaded on its own.
+
+**The split decides what a bridge means.** With the split on (the default),
+every bridge of a target channel is its own recording and its own upload:
+
+```yaml
+recording:
+  split_on_transfer: true
+```
+
+With the split off, the recording of the target channel runs through the
+transfer and the whole call stays **one** record and **one** upload:
 
 ```yaml
 recording:
   split_on_transfer: false
 ```
 
-The channel of the detection table is then recorded from the beginning to the
-end of the call, also after a transfer.
-
 Every leg has its own errors: the record of a leg in the audit log shows only
 what went wrong with **that** leg.
-
-`recording.split_on_transfer: false` turns it off: the recording then runs
-through the transfer and the call stays one record.
 
 ### Stereo tracks and `member_channel`
 

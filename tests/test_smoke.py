@@ -1536,6 +1536,153 @@ def test_an_internal_call_can_be_uploaded() -> None:
     print("ok  an internal call can be uploaded")
 
 
+def test_every_target_of_a_transfer_chain_is_recorded() -> None:
+    """A transfer chain: every target channel of the call is recorded.
+
+    The customer (a trunk) calls the target 00687, the call is transferred
+    to a channel that is not a target (00605) and then to another target
+    (00608).  The customer side is recorded twice: once for 00687 and once
+    for 00608.  The bridge with 00605 is not recorded - no target is on it.
+    """
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            cfg = _config(directory)
+            cfg.detection.direction_rule = "linkedid"
+            cfg.detection.extension_number_ranges = ("101-599",)
+            cfg.detection.peer_number_ranges = ("00401-00999",)
+            cfg.detection.network_channel_patterns = ("SIP/eut*",)
+            cfg.recording.split_on_transfer = True
+
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [
+                DetectionRow(channel="SIP/00687", crmid=406843260),
+                DetectionRow(channel="SIP/00608", crmid=406843260),
+            ]
+            store = RowStore()
+            service.store = store
+
+            uploads = []
+
+            def fake_upload(path, meta=None, payload=None, json_body=None):
+                uploads.append(Path(path).name)
+                return UploadResult(ok=True, result_code=1000, request_id=1)
+
+            service.mango.upload = fake_upload  # type: ignore[assignment]
+
+            async def event(**fields) -> None:
+                await service.on_event(
+                    service.manager,
+                    Message({"Event": fields.pop("event"), **fields}),
+                )
+                if service._tasks:
+                    await asyncio.gather(
+                        *list(service._tasks), return_exceptions=True
+                    )
+
+            def write_files(action) -> None:
+                options = action["Options"]
+                rx = options.split("r(")[1].split(")")[0]
+                tx = options.split("t(")[1].split(")")[0]
+                for name, values in ((rx, [1, 2, 3, 4]), (tx, [10, 20, 30, 40])):
+                    with wave.open(str(directory / name), "wb") as handle:
+                        handle.setnchannels(1)
+                        handle.setsampwidth(2)
+                        handle.setframerate(8000)
+                        handle.writeframes(
+                            b"".join(struct.pack("<h", value) for value in values)
+                        )
+
+            linkedid = "1797426216.49277"
+
+            # the customer calls the first target
+            await event(
+                event="Newchannel",
+                Channel="SIP/eutmsk-trunk-00000001",
+                CallerIDNum="11221212112",
+                Uniqueid="1797426216.1",
+                Linkedid=linkedid,
+            )
+            await event(
+                event="Newchannel",
+                Channel="SIP/00687-00000002",
+                CallerIDNum="11221212112",
+                Uniqueid="1797426216.2",
+                Linkedid=linkedid,
+            )
+            await event(
+                event="Newstate", Channel="SIP/00687-00000002", ChannelState="4"
+            )
+            await asyncio.sleep(0)
+            write_files(service.manager.actions[0])
+
+            # the call is transferred away from the first target
+            await event(
+                event="Bridge",
+                Bridgestate="Unlink",
+                Channel1="SIP/00687-00000002",
+                Channel2="SIP/eutmsk-trunk-00000001",
+                Uniqueid2="1797426216.1",
+                BridgeID="bridge-1",
+            )
+            await event(
+                event="Hangup", Channel="SIP/00687-00000002", Cause="16"
+            )
+            await asyncio.sleep(0)
+            if service._tasks:
+                await asyncio.gather(*list(service._tasks), return_exceptions=True)
+
+            # the first target was recorded
+            assert len(uploads) == 1, uploads
+            assert len(store.rows) == 1, store.rows
+            assert store.rows[0][0] == "SIP/00687-00000002", store.rows
+
+            # the call goes to a channel that is not a target: nothing is
+            # recorded for it
+            await event(
+                event="Newchannel",
+                Channel="SIP/00605-00000003",
+                CallerIDNum="11221212112",
+                Uniqueid="1797426216.3",
+                Linkedid=linkedid,
+            )
+            await event(
+                event="Newstate", Channel="SIP/00605-00000003", ChannelState="4"
+            )
+            await asyncio.sleep(0)
+            assert len(uploads) == 1, uploads
+
+            # the customer is transferred to another target: it is recorded
+            await event(
+                event="Newchannel",
+                Channel="SIP/00608-00000004",
+                CallerIDNum="11221212112",
+                Uniqueid="1797426216.4",
+                Linkedid=linkedid,
+            )
+            await event(
+                event="Newstate", Channel="SIP/00608-00000004", ChannelState="4"
+            )
+            await asyncio.sleep(0)
+            write_files(service.manager.actions[-1])
+            await event(
+                event="Hangup", Channel="SIP/00608-00000004", Cause="16"
+            )
+            await asyncio.sleep(0)
+            if service._tasks:
+                await asyncio.gather(*list(service._tasks), return_exceptions=True)
+
+            # the second target was recorded as well
+            assert len(uploads) == 2, uploads
+            assert len(store.rows) == 2, store.rows
+            assert store.rows[1][0] == "SIP/00608-00000004", store.rows
+
+    asyncio.run(scenario())
+    print("ok  every target of a transfer chain is recorded")
+
+
 def test_extension_column() -> None:
     """The extension column: the peer 00607 belongs to the employee 307."""
 
@@ -5258,6 +5405,7 @@ def main() -> int:
     test_peer_decision_table()
     test_internal_call_is_skipped()
     test_an_internal_call_can_be_uploaded()
+    test_every_target_of_a_transfer_chain_is_recorded()
     test_transfer_makes_two_legs()
     test_a_leg_that_is_bridged_again_is_recorded()
     test_the_files_of_a_failed_leg_are_removed()
