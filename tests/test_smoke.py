@@ -250,7 +250,7 @@ def test_service_flow() -> None:
             assert session.to_number == "375291234567"
 
             # Asterisk writes the two mono files
-            base = "mango_11_16999999997"
+            base = "mango_11_1699999999.7"
 
             def write_mono(path: Path, values) -> None:
                 with wave.open(str(path), "wb") as handle:
@@ -573,14 +573,14 @@ def test_calls_store() -> None:
     client = MangoClient(cfg.mango, LOG)
     json_body = client.serialize(meta.to_payload("user_id"))
 
-    call_id = store.create(Session(), meta, json_body, "mango_11_16999999997.wav")
+    call_id = store.create(Session(), meta, json_body, "mango_11_1699999999.7.wav")
     assert call_id == 42, call_id
     insert = [s for s in connection.statements if s[0].upper().startswith("INSERT")]
     assert len(insert) == 1
     assert "`asterisk`.`detectionm_calls`" in insert[0][0]
     assert insert[0][1][4] == 11  # crmid
     assert insert[0][1][14] == "pending"  # status
-    assert insert[0][1][13] == "mango_11_16999999997.wav"  # wav_file
+    assert insert[0][1][13] == "mango_11_1699999999.7.wav"  # wav_file
     assert insert[0][1][15] == json_body  # the exact signed body
 
     store.finish(call_id, UploadResult(ok=True, result_code=1000, request_id=4242))
@@ -682,7 +682,7 @@ def test_multipart_signature_roundtrip() -> None:
 
     try:
         with tempfile.TemporaryDirectory() as tmp:
-            wav = Path(tmp) / "mango_11_16999999997.wav"
+            wav = Path(tmp) / "mango_11_1699999999.7.wav"
             with wave.open(str(wav), "wb") as handle:
                 handle.setnchannels(2)
                 handle.setsampwidth(2)
@@ -720,7 +720,7 @@ def test_multipart_signature_roundtrip() -> None:
     ).hexdigest()
     assert fields["sign"].decode("utf-8") == expected
     assert json.loads(json_field)["user_id"] == 11
-    assert filenames["file"] == "mango_11_16999999997.wav", filenames
+    assert filenames["file"] == "mango_11_1699999999.7.wav", filenames
     print("ok  multipart signature roundtrip")
 
 
@@ -1917,8 +1917,8 @@ def test_the_files_of_a_failed_leg_are_removed() -> None:
         service = RecorderService(cfg, LOG)
 
         # the files of Asterisk are there, but the leg never found them
-        rx = directory / "mango_11_16999999997-rx.wav"
-        tx = directory / "mango_11_16999999997-tx.wav"
+        rx = directory / "mango_11_1699999999.7-rx.wav"
+        tx = directory / "mango_11_1699999999.7-tx.wav"
         for path in (rx, tx):
             path.write_bytes(b"RIFF")
 
@@ -4353,7 +4353,7 @@ def test_the_timestamps_are_the_local_time() -> None:
                 await asyncio.sleep(0)
 
                 # Asterisk writes the two mono files
-                base = "mango_11_16999999997"
+                base = "mango_11_1699999999.7"
 
                 def write_mono(path: Path, values) -> None:
                     with wave.open(str(path), "wb") as handle:
@@ -4416,7 +4416,9 @@ def test_the_file_name_carries_the_linkedid() -> None:
 
     The name carries the uniqueid **and** the linkedid of the call: the
     linkedid is what connects the channels of one call, so it is the id that
-    is searched for in the events of Asterisk.
+    is searched for in the events of Asterisk.  The ids are written the way
+    Asterisk writes them, so that the same search finds the call in the log
+    of Asterisk and its files in the recording directory.
     """
 
     async def scenario() -> None:
@@ -4453,14 +4455,18 @@ def test_the_file_name_carries_the_linkedid() -> None:
             await asyncio.sleep(0)
 
             options = service.manager.actions[0]["Options"]
-            assert "mango_11_724109419578_724107619570-rx.wav" in options, options
-            assert "mango_11_724109419578_724107619570-tx.wav" in options, options
-            # the name must stay short enough for Asterisk and for MANGO
             name = Path(options.split("r(")[1].split(")")[0]).name
+            assert name == "mango_11_1797241094.19578_1797241076.19570-rx.wav", name
+            assert (
+                "mango_11_1797241094.19578_1797241076.19570-tx.wav" in options
+            ), options
+            # the name must stay short enough for Asterisk and for MANGO
             assert len(name) <= 64, name
-            assert name == "mango_11_724109419578_724107619570-rx.wav", name
+            # the ids are found again with a search for the id of Asterisk
+            assert "1797241076.19570" in name, name
+            assert "1797241094.19578" in name, name
 
-            # a call without a linkedid keeps the old name
+            # a call without a linkedid keeps the uniqueid
             await service.on_event(
                 service.manager,
                 Message(
@@ -4485,7 +4491,7 @@ def test_the_file_name_carries_the_linkedid() -> None:
             )
             await asyncio.sleep(0)
             options = service.manager.actions[1]["Options"]
-            assert "mango_11_16999999997-rx.wav" in options, options
+            assert "mango_11_1699999999.7-rx.wav" in options, options
 
     asyncio.run(scenario())
     print("ok  the file name carries the linkedid")
@@ -4776,11 +4782,11 @@ def test_the_files_of_a_leg_without_names_are_removed() -> None:
         service = RecorderService(cfg, LOG)
 
         # the files of the first leg
-        rx = directory / "mango_11_16999999997-rx.wav"
-        tx = directory / "mango_11_16999999997-tx.wav"
-        merged = directory / "mango_11_16999999997.wav"
+        rx = directory / "mango_11_1699999999.7-rx.wav"
+        tx = directory / "mango_11_1699999999.7-tx.wav"
+        merged = directory / "mango_11_1699999999.7.wav"
         # the files of the next leg: they must not be touched
-        rx2 = directory / "mango_11_16999999997_2-rx.wav"
+        rx2 = directory / "mango_11_1699999999.7_2-rx.wav"
         for path in (rx, tx, merged, rx2):
             path.write_bytes(b"RIFF")
 
@@ -4904,7 +4910,7 @@ def test_the_files_of_the_former_calls_are_removed_at_the_start() -> None:
         service = RecorderService(cfg, LOG)
 
         # a file of a former call
-        old = directory / "mango_11_16999999997-rx.wav"
+        old = directory / "mango_11_1699999999.7-rx.wav"
         old.write_bytes(b"RIFF")
         old_time = service.started_at - 3600
         os.utime(str(old), (old_time, old_time))
@@ -4912,7 +4918,7 @@ def test_the_files_of_the_former_calls_are_removed_at_the_start() -> None:
         other = directory / "important.wav"
         other.write_bytes(b"RIFF")
         # the file of a call that is running now
-        fresh = directory / "mango_11_16999999998-rx.wav"
+        fresh = directory / "mango_11_1699999999.8-rx.wav"
         fresh.write_bytes(b"RIFF")
 
         service._clean_stale_files()

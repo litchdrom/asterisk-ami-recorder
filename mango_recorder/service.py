@@ -44,6 +44,14 @@ from .detection import (
 from .mango_api import CallMeta, MangoClient, UploadResult
 
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9_-]")
+# The ids of Asterisk ("1797241094.19578") keep their dot: a search for
+# the id in the log of Asterisk has to find the files of the call with the
+# same search.
+_SAFE_ID = re.compile(r"[^A-Za-z0-9_.-]")
+# The longest name of a file, without the extension.
+_MAX_BASE_NAME = 60
+# The longest id that is written into the name.
+_MAX_ID_LENGTH = 24
 _MAX_SESSION_SECONDS = 4 * 3600
 
 # The channel variable that carries the id of our MixMonitor.  Asterisk
@@ -1246,16 +1254,20 @@ class RecorderService:
 
             mango_<crmid>_<uniqueid>_<linkedid>[_<leg>]
 
-        The ids are shortened to their last 12 digits (the dot of
-        ``1797241094.19578`` is dropped): the beginning of a uniqueid and of
-        a linkedid is the same when they belong to the same call.
+        The ids are written the way Asterisk writes them
+        (``1797241094.19578``): a search for the linkedid in the log of
+        Asterisk finds the files of the call in the recording directory
+        with the same search::
+
+            grep 1797241076.19570 /var/log/asterisk/messages
+            ls /var/spool/asterisk/monitor/dan/ | grep 1797241076.19570
         """
 
-        unique = _SAFE_NAME.sub("", session.uniqueid or "")
+        unique = _SAFE_ID.sub("", session.uniqueid or "").lstrip(".")
         if not unique:
             unique = uuid.uuid4().hex[:12]
-        unique = unique[-12:]
-        linked = _SAFE_NAME.sub("", session.linkedid or "")[-12:]
+        unique = unique[:_MAX_ID_LENGTH]
+        linked = _SAFE_ID.sub("", session.linkedid or "").lstrip(".")[:_MAX_ID_LENGTH]
         prefix = _SAFE_NAME.sub("", self.cfg.recording.filename_prefix) or "mango"
         index = session.leg if leg_index is None else leg_index
         # the second leg of a transferred call needs its own name
@@ -1263,12 +1275,15 @@ class RecorderService:
 
         head = f"{prefix}_{session.row.crmid}_{unique}"
         if not linked:
-            return (head + suffix)[:56]
-        # the linkedid is the part that is cut when the name would be too
-        # long - the uniqueid and the leg must always be there
-        room = 56 - len(head) - len(suffix) - 1
+            return (head + suffix)[:_MAX_BASE_NAME]
+        name = f"{head}_{linked}{suffix}"
+        if len(name) <= _MAX_BASE_NAME:
+            return name
+        # the name is too long: the linkedid is cut - the uniqueid and the
+        # leg must always be there
+        room = _MAX_BASE_NAME - len(head) - len(suffix) - 1
         if room < 4:
-            return (head + suffix)[:56]
+            return (head + suffix)[:_MAX_BASE_NAME]
         return f"{head}_{linked[:room]}{suffix}"
 
     async def _start_recording(self, session: CallSession) -> None:

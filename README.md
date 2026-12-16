@@ -500,7 +500,7 @@ looked for there — the monitored directory of the PBX is never searched:
 ```
 Action: MixMonitor
 Channel: SIP/1010-00002074
-Options: r(/var/spool/asterisk/monitor/dan/mango_406797983_632170215240_632170123456-rx.wav)t(/var/spool/asterisk/monitor/dan/mango_406797983_632170215240_632170123456-tx.wav)i(MANGO_MIXMONITOR_ID)
+Options: r(/var/spool/asterisk/monitor/dan/mango_406797983_1797241094.19578_1797241032.19560-rx.wav)t(/var/spool/asterisk/monitor/dan/mango_406797983_1797241094.19578_1797241032.19560-tx.wav)i(MANGO_MIXMONITOR_ID)
 ```
 
 **The name of a file carries the ids of the call.** It is built as
@@ -513,19 +513,22 @@ mango_<crmid>_<uniqueid>_<linkedid>[_<leg>].wav
 |---|---|
 | `mango` | `recording.filename_prefix` |
 | `406797983` | the `crmid` of the detection table |
-| `632170215240` | the last 12 digits of the **uniqueid** of the channel (`1797241094.19578`) |
-| `632170123456` | the last 12 digits of the **linkedid** of the call (`1797241032.19560`) — the id that connects the channels of one call |
+| `1797241094.19578` | the **uniqueid** of the channel, written the way Asterisk writes it |
+| `1797241032.19560` | the **linkedid** of the call, written the way Asterisk writes it — the id that connects the channels of one call |
 | `_2` | the leg, when the call was transferred |
 
-Both ids are shortened to their last 12 digits (the dot is dropped), because the
-beginning of a uniqueid and of a linkedid is the same when they belong to the
-same call. A file is therefore found again in the log of Asterisk with a
-search for the id of the call:
+Both ids are written **unchanged**, the dot included, so that the same search
+finds the call in the log of Asterisk and its files in the recording
+directory:
 
 ```
-grep 1797241032.19560 /var/log/asterisk/ami.log   # the events of the call
-ls /var/spool/asterisk/monitor/dan/ | grep 632170123456   # its files
+grep 1797241032.19560 /var/log/asterisk/messages   # the events of the call
+ls /var/spool/asterisk/monitor/dan/ | grep 1797241032.19560   # its files
 ```
+
+The name stays below 64 characters (`mango_406797983_1797241094.19578_1797241032.19560_2-rx.wav`),
+so that Asterisk and MANGO can handle it. A name that would be too long is
+cut at the linkedid — the uniqueid and the leg are always there.
 
 **The options are not separated by commas.** Asterisk builds the arguments of
 the application as `file,options,command` and cuts that string into three
@@ -559,8 +562,8 @@ If the files are not there, the log says where they were looked for and what
 each directory holds:
 
 ```
-WARNING the recording files of SIP/1010-00002074 are not there: mango_406797983_632170215240-rx.wav, …
-WARNING   /var/spool/asterisk/monitor/dan: 3 file(s): mango_406797983_632170215240-rx.wav.wav, …
+WARNING the recording files of SIP/1010-00002074 are not there: mango_406797983_1797241094.19578-rx.wav, …
+WARNING   /var/spool/asterisk/monitor/dan: 3 file(s): mango_406797983_1797241094.19578-rx.wav.wav, …
 ```
 
 **The recording directory is emptied again.** The two mono files of a leg and
@@ -619,11 +622,11 @@ this:
 
 ```
 INFO  call detected on SIP/00687-00000042 (crmid=406843260, caller=89110840162, extension=307, kind=extension, linkedid=1797241032.19560)
-INFO  recording started on SIP/00687-00000042 (leg 1) -> mango_406843260_632170215240-rx.wav, mango_406843260_632170215240-tx.wav
+INFO  recording started on SIP/00687-00000042 (leg 1) -> mango_406843260_1797241094.19578-rx.wav, mango_406843260_1797241094.19578-tx.wav
 INFO  the channel SIP/00687-00000042 hangs up, stopping the recorder
 INFO  recording stopped on SIP/00687-00000042 (leg 1)
-INFO  the recording files of SIP/00687-00000042 (leg 1) are ready: rx=mango_406843260_632170215240-rx.wav (196K), tx=mango_406843260_632170215240-tx.wav (184K)
-INFO  stereo wav ready for SIP/00687-00000042 (leg 1): mango_406843260_632170215240_632170123456.wav (96000 frames, 6.00s, 8000 Hz, 375K)
+INFO  the recording files of SIP/00687-00000042 (leg 1) are ready: rx=mango_406843260_1797241094.19578-rx.wav (196K), tx=mango_406843260_1797241094.19578-tx.wav (184K)
+INFO  stereo wav ready for SIP/00687-00000042 (leg 1): mango_406843260_1797241094.19578_1797241032.19560.wav (96000 frames, 6.00s, 8000 Hz, 375K)
 INFO  upload ok for SIP/00687-00000042 (leg 1, request_id=4242, result=1000, 375K)
 INFO  call #60 stored in detectionm_calls (pending, SIP/00687-00000042)
 INFO  the files of SIP/00687-00000042 (leg 1) are removed (3 file(s))
