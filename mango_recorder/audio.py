@@ -84,7 +84,16 @@ def wav_is_complete(path: str | Path) -> bool:
     except OSError:
         return False
 
-    if len(header) < 44 or header[:4] != b"RIFF" or header[8:12] != b"WAVE":
+    if size == 0:
+        # An empty file: not a single frame was written.  Asterisk writes
+        # the header of a MixMonitor file with the first frame, so an empty
+        # file is a recorder that never got any media - it is not a
+        # finished recording.
+        return False
+    if len(header) < 44:
+        # the header is not written yet (or the file is not a WAV file)
+        return header[:4] != b"RIFF"
+    if header[:4] != b"RIFF" or header[8:12] != b"WAVE":
         # not a WAV file: nothing to check
         return True
 
@@ -174,7 +183,23 @@ def merge_stereo(
     tx_path = Path(tx_path)
     out_path = Path(out_path)
 
-    with wave.open(str(rx_path), "rb") as rx, wave.open(str(tx_path), "rb") as tx:
+    for path in (rx_path, tx_path):
+        try:
+            size = path.stat().st_size
+        except OSError as exc:
+            raise AudioError(f"cannot read the recording {path}: {exc}") from exc
+        if size == 0:
+            # An empty file: the recorder never got a single frame.  It
+            # happens when the channel had no media at all.
+            raise AudioError(f"the recording file is empty: {path}")
+
+    try:
+        rx, tx = wave.open(str(rx_path), "rb"), wave.open(str(tx_path), "rb")
+    except (EOFError, wave.Error, OSError) as exc:
+        # A file that is not a WAV file (an empty or a truncated one)
+        raise AudioError(f"cannot read the recording: {exc}") from exc
+
+    with rx, tx:
         if rx.getnchannels() != 1 or tx.getnchannels() != 1:
             raise AudioError("rx/tx recordings must be mono")
         rate = rx.getframerate()

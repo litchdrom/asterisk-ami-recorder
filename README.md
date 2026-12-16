@@ -604,6 +604,13 @@ recording. The recorder therefore waits until the file does not grow any more
 *and* the sizes in its header match the file. A file that Asterisk never closed
 is reported as missing instead of being uploaded as an empty recording.
 
+**An empty file is not a recording.** Asterisk writes the header of a
+MixMonitor file with the **first frame**: a file that is empty belongs to a
+recorder that never got any media — the channel was not bridged, or it was
+already monitored by someone else. Such a file is not read: the recorder says
+`the recording file is empty` and the row of the call says the same, instead
+of uploading a recording without any sound.
+
 ### The log of one call
 
 Every step of a call is written to the log at the **INFO** level, so that the
@@ -720,6 +727,20 @@ Local channels (Asterisk swaps them to connect the ends of the call) does not
 really transfer: the monitored channel stays in the call. Such a bridge does
 not end the leg and does not start a new one — the recording of the channel
 runs through the transfer.
+
+**The hangup of a Local channel does not end the leg either.** Asterisk
+destroys the Local channels and makes new ones when the call is transferred:
+their `HangupRequest` is the middle of the call, not its end. The recorder
+ignores it — otherwise the recorder is stopped in the middle of the
+conversation, the files stay empty (Asterisk writes the header of a MixMonitor
+file with the first frame) and the call cannot be merged.
+
+**The leg that ends is always written.** When the channel is bridged again,
+the recorder of the previous leg is stopped first — a channel must not carry
+two MixMonitors, the second one would get no media at all — and the previous
+leg is written: its recording is uploaded and its files are removed. A leg
+that is only thrown away would leave its files in the recording directory and
+its call would never reach MANGO.
 
 For such a PBX, turn the split off, so that the whole call is **one** record
 and **one** upload:

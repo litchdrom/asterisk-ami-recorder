@@ -842,7 +842,20 @@ class RecorderService:
                     session.channel,
                     session.leg + 1,
                 )
-                session.leg += 1
+                # The recorder of the previous leg is stopped first: a
+                # channel that carries two MixMonitors writes two sets of
+                # files, and the second one gets no media at all - its
+                # files stay empty.
+                await self._stop_recording(session)
+                # The previous leg is written: its recording is uploaded and
+                # its files are removed.  A leg that is only thrown away
+                # would leave its files in the recording directory and its
+                # call would never reach MANGO.
+                leg = self._snapshot_leg(session)
+                if self._claim_leg(session, leg):
+                    self._spawn(self._finalize_leg(session, leg))
+                # the next leg starts with a clean slate
+                session.leg = leg.index + 1
                 session.files = {}
                 session.file_paths = {}
                 session.started_at = None
@@ -1047,6 +1060,18 @@ class RecorderService:
             return
 
         linkedid = _header(message, "Linkedid")
+        if channel.lower().startswith("local/"):
+            # The Local channels of a transfer are the middle of the call:
+            # Asterisk destroys them and makes new ones when the call is
+            # transferred.  Their hangup is not the end of the call - the
+            # leg of the monitored channel goes on.  (A Local channel of
+            # the detection table was handled above: it is our own
+            # channel.)
+            self.log.info(
+                "the local channel %s is gone, the leg of the call goes on",
+                channel,
+            )
+            return
         # The dict is copied: the Hangup event of the channel is handled
         # while this handler waits for the answer of Asterisk, and it takes
         # the session out of the dict.  Iterating over the dict itself
@@ -1551,11 +1576,14 @@ class RecorderService:
 
             wav_path = self._build_stereo(session, leg)
             if wav_path is None:
+                # The errors of the leg are written into the row: they say
+                # why the recording could not be built.
+                reason = "; ".join(leg.errors) or "the recording could not be built"
                 await asyncio.to_thread(
                     self.store.finish,
                     call_id,
                     None,
-                    "; ".join(session.errors) or "the recording could not be built",
+                    reason,
                 )
                 return
 
@@ -1718,14 +1746,20 @@ class RecorderService:
             if path is None:
                 self.log.warning("  %s: not found", name)
                 continue
+            size = self._file_size(path)
             try:
                 complete = audio.wav_is_complete(path)
             except OSError:
                 complete = False
+            if not size:
+                self.log.warning(
+                    "  %s: empty - the recorder got no media at all", name
+                )
+                continue
             self.log.warning(
                 "  %s: %s, the header is %s",
                 name,
-                _size(self._file_size(path)),
+                _size(size),
                 "complete" if complete else "not complete - Asterisk did not "
                 "close the file (the recorder was not stopped?)",
             )
@@ -1825,13 +1859,13 @@ class RecorderService:
                 )
         except audio.AudioError as exc:
             self.log.error("cannot build the stereo WAV for %s: %s", session.channel, exc)
-            session.errors.append(str(exc))
+            leg.errors.append(str(exc))
             return None
         except KeyError as exc:
             self.log.error(
                 "the recording of %s is incomplete: %s", session.channel, exc
             )
-            session.errors.append(f"missing recording file: {exc}")
+            leg.errors.append(f"missing recording file: {exc}")
             return None
 
         if info.duration < self.cfg.recording.min_duration_seconds:

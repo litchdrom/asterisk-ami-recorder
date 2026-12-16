@@ -4924,6 +4924,220 @@ def test_the_files_of_the_former_calls_are_removed_at_the_start() -> None:
     print("ok  the files of the former calls are removed at the start")
 
 
+def test_the_local_channel_of_a_transfer_does_not_end_the_leg() -> None:
+    """A transfer destroys the Local channels and makes new ones.
+
+    The hangup of a Local channel is not the end of the call: the leg of
+    the monitored channel goes on, the recorder keeps running and the
+    recording is not cut in the middle.  (A Local channel that is closed
+    too early stops the recorder right away - the files stay empty and
+    the call cannot be merged.)
+    """
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            cfg = _config(directory)
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [DetectionRow(channel="SIP/00687", crmid=11)]
+            store = RowStore()
+            service.store = store
+
+            uploads = []
+
+            def fake_upload(path, meta=None, payload=None, json_body=None):
+                uploads.append(Path(path).name)
+                return UploadResult(ok=True, result_code=1000, request_id=1)
+
+            service.mango.upload = fake_upload  # type: ignore[assignment]
+
+            async def event(**fields) -> None:
+                await service.on_event(
+                    service.manager,
+                    Message({"Event": fields.pop("event"), **fields}),
+                )
+                if service._tasks:
+                    await asyncio.gather(
+                        *list(service._tasks), return_exceptions=True
+                    )
+
+            await event(
+                event="Newchannel",
+                Channel="SIP/00687-00000001",
+                CallerIDNum="1010",
+                Uniqueid="1699999999.7",
+                Linkedid="1699999999.7",
+            )
+            await event(
+                event="Newstate", Channel="SIP/00687-00000001", ChannelState="4"
+            )
+            # the channel is bridged with a Local channel (a transfer)
+            await event(
+                event="Bridge",
+                Bridgestate="Link",
+                Channel1="SIP/00687-00000001",
+                Channel2="Local/303@karex-00000002",
+                Uniqueid2="1699999999.2",
+                BridgeID="bridge-1",
+            )
+            assert len(service.manager.actions) == 1, service.manager.actions
+
+            # the Local channel is destroyed: the leg goes on
+            await event(
+                event="HangupRequest",
+                Channel="Local/303@karex-00000002;1",
+                Linkedid="1699999999.7",
+            )
+            assert not store.rows, store.rows
+            assert not uploads, uploads
+            # the recorder still runs
+            assert not [
+                item
+                for item in service.manager.actions
+                if item["Action"] == "StopMixMonitor"
+            ], service.manager.actions
+
+            # the call itself ends
+            await event(
+                event="Hangup", Channel="SIP/00687-00000001", Cause="16"
+            )
+            assert len(store.rows) == 1, store.rows
+
+    asyncio.run(scenario())
+    print("ok  the local channel of a transfer does not end the leg")
+
+
+def test_an_empty_recording_is_not_a_finished_one() -> None:
+    """An empty file is not a recording.
+
+    Asterisk writes the header of a MixMonitor file with the first frame:
+    a file that is empty belongs to a recorder that never got any media.
+    It must not be read as a finished (empty) recording, and the merge
+    must say what is wrong instead of crashing.
+    """
+
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        rx = directory / "rx.wav"
+        tx = directory / "tx.wav"
+        rx.write_bytes(b"")
+        tx.write_bytes(b"")
+
+        assert not audio.wav_is_complete(rx)
+        assert not audio.wav_is_complete(tx)
+
+        try:
+            audio.merge_stereo(rx, tx, directory / "out.wav")
+        except audio.AudioError as exc:
+            assert "empty" in str(exc), exc
+        else:
+            raise AssertionError("an empty recording must not be merged")
+
+    print("ok  an empty recording is not a finished one")
+
+
+def test_the_leg_that_is_bridged_again_is_written() -> None:
+    """The leg that ends when the channel is bridged again is not lost.
+
+    The recorder of the previous leg is stopped (a channel must not carry
+    two MixMonitors) and the leg is written: its recording is uploaded and
+    its files are removed.
+    """
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            cfg = _config(directory)
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [DetectionRow(channel="PJSIP/7001", crmid=11)]
+            store = RowStore()
+            service.store = store
+
+            uploads = []
+
+            def fake_upload(path, meta=None, payload=None, json_body=None):
+                uploads.append(Path(path).name)
+                return UploadResult(ok=True, result_code=1000, request_id=1)
+
+            service.mango.upload = fake_upload  # type: ignore[assignment]
+
+            def write_files(action) -> None:
+                options = action["Options"]
+                rx = options.split("r(")[1].split(")")[0]
+                tx = options.split("t(")[1].split(")")[0]
+                for name, values in ((rx, [1, 2, 3, 4]), (tx, [10, 20, 30, 40])):
+                    with wave.open(str(directory / name), "wb") as handle:
+                        handle.setnchannels(1)
+                        handle.setsampwidth(2)
+                        handle.setframerate(8000)
+                        handle.writeframes(
+                            b"".join(struct.pack("<h", value) for value in values)
+                        )
+
+            async def event(**fields) -> None:
+                await service.on_event(
+                    service.manager,
+                    Message({"Event": fields.pop("event"), **fields}),
+                )
+                if service._tasks:
+                    await asyncio.gather(
+                        *list(service._tasks), return_exceptions=True
+                    )
+
+            await event(
+                event="Newchannel",
+                Channel="PJSIP/7001-00000001",
+                CallerIDNum="7001",
+                Uniqueid="1699999999.7",
+                Linkedid="1699999999.7",
+            )
+            await event(
+                event="Newstate", Channel="PJSIP/7001-00000001", ChannelState="4"
+            )
+            write_files(service.manager.actions[0])
+
+            # the first bridge
+            await event(
+                event="Bridge",
+                Bridgestate="Link",
+                Channel1="PJSIP/7001-00000001",
+                Channel2="SIP/trunk-00000003",
+                Uniqueid2="1699999999.3",
+                BridgeID="bridge-1",
+            )
+            # the bridge is left and the channel is bridged again, without
+            # an Unlink event in between: the leg is over, but nothing
+            # wrote it
+            session = service.sessions["PJSIP/7001-00000001"]
+            session.stopped_at = session.started_at
+            await event(
+                event="Bridge",
+                Bridgestate="Link",
+                Channel1="PJSIP/7001-00000001",
+                Channel2="SIP/other-00000004",
+                Uniqueid2="1699999999.4",
+                BridgeID="bridge-2",
+            )
+
+            # the previous leg was written and uploaded
+            assert len(store.rows) == 1, store.rows
+            assert store.rows[0][3] == 1, store.rows
+            assert len(uploads) == 1, uploads
+            # the recorder of the first leg was stopped before the second
+            # one was attached
+            actions = service.manager.actions
+            stops = [i for i, a in enumerate(actions) if a["Action"] == "StopMixMonitor"]
+            monitors = [i for i, a in enumerate(actions) if a["Action"] == "MixMonitor"]
+            assert len(monitors) == 2, actions
+            assert len(stops) == 1, actions
+            assert stops[0] < monitors[1], actions
+
+    asyncio.run(scenario())
+    print("ok  the leg that is bridged again is written")
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     test_raw_to_wav()
@@ -5004,6 +5218,9 @@ def main() -> int:
     test_the_files_of_a_leg_without_names_are_removed()
     test_the_files_of_the_former_calls_are_removed_at_the_start()
     test_the_chain_is_logged_at_info_level()
+    test_the_local_channel_of_a_transfer_does_not_end_the_leg()
+    test_an_empty_recording_is_not_a_finished_one()
+    test_the_leg_that_is_bridged_again_is_written()
     print("\nall smoke tests passed")
     return 0
 
