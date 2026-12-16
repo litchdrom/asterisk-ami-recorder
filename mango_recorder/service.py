@@ -874,6 +874,13 @@ class RecorderService:
                 # the bridge of an older leg - not ours
                 return
             if not self.cfg.recording.split_on_transfer:
+                # The whole call is one recording: the leg goes on, also
+                # when the call is transferred.
+                self.log.info(
+                    "the channel %s leaves the bridge of %s: the recording goes on",
+                    session.channel,
+                    far,
+                )
                 return
             if far and not self._is_real_peer(far):
                 # the middle of the call (the Local channels of a
