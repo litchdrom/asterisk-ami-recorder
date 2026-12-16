@@ -1436,6 +1436,106 @@ def test_internal_call_is_skipped() -> None:
     print("ok  internal call is skipped")
 
 
+def test_an_internal_call_can_be_uploaded() -> None:
+    """A call between two of our own channels can be uploaded.
+
+    Every bridge of the call gets its own recording: the employee of the
+    detection table talks to a colleague, the call is transferred and the
+    colleague comes back.  The speech recognition then hears the colleague
+    as well - that is what ``detection.upload_internal_calls`` is for.
+    """
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            cfg = _config(directory)
+            cfg.detection.direction_rule = "linkedid"
+            cfg.detection.extension_number_ranges = ("101-599",)
+            cfg.detection.peer_number_ranges = ("00401-00999",)
+            cfg.detection.upload_internal_calls = True
+
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [DetectionRow(channel="SIP/00607", crmid=22)]
+            store = RowStore()
+            service.store = store
+
+            uploads = []
+
+            def fake_upload(path, meta=None, payload=None, json_body=None):
+                uploads.append(Path(path).name)
+                return UploadResult(ok=True, result_code=1000, request_id=1)
+
+            service.mango.upload = fake_upload  # type: ignore[assignment]
+
+            async def event(**fields) -> None:
+                await service.on_event(
+                    service.manager,
+                    Message({"Event": fields.pop("event"), **fields}),
+                )
+                if service._tasks:
+                    await asyncio.gather(
+                        *list(service._tasks), return_exceptions=True
+                    )
+
+            def write_files(action) -> None:
+                options = action["Options"]
+                rx = options.split("r(")[1].split(")")[0]
+                tx = options.split("t(")[1].split(")")[0]
+                for name, values in ((rx, [1, 2, 3, 4]), (tx, [10, 20, 30, 40])):
+                    with wave.open(str(directory / name), "wb") as handle:
+                        handle.setnchannels(1)
+                        handle.setsampwidth(2)
+                        handle.setframerate(8000)
+                        handle.writeframes(
+                            b"".join(struct.pack("<h", value) for value in values)
+                        )
+
+            # the employee of the detection table and a colleague: both are
+            # our own channels, the call stays inside the PBX
+            await event(
+                event="Newchannel",
+                Channel="SIP/00607-00000001",
+                CallerIDNum="307",
+                Uniqueid="1699999999.1",
+                Linkedid="1699999999.1",
+            )
+            await event(
+                event="Newchannel",
+                Channel="SIP/00618-00000002",
+                CallerIDNum="307",
+                Uniqueid="1699999999.2",
+                Linkedid="1699999999.1",
+            )
+            await event(
+                event="Newstate", Channel="SIP/00607-00000001", ChannelState="4"
+            )
+            await asyncio.sleep(0)
+            write_files(service.manager.actions[0])
+
+            await event(
+                event="Hangup", Channel="SIP/00607-00000001", Cause="16"
+            )
+            await asyncio.sleep(0)
+            if service._tasks:
+                await asyncio.gather(*list(service._tasks), return_exceptions=True)
+
+            # the call was stored and uploaded
+            assert len(store.rows) == 1, store.rows
+            assert len(uploads) == 1, uploads
+            assert store.rows[0][1].endswith(".wav"), store.rows
+
+            audit = Path(cfg.audit_log).read_text(encoding="utf-8").strip()
+            record = json.loads(audit)
+            assert record["skipped"] is False, record
+            assert record["upload"]["ok"] is True, record
+            assert record["direction"] == "OUT", record
+            assert record["direction_source"] == "ami:linkedid:internal", record
+
+    asyncio.run(scenario())
+    print("ok  an internal call can be uploaded")
+
+
 def test_extension_column() -> None:
     """The extension column: the peer 00607 belongs to the employee 307."""
 
@@ -5157,6 +5257,7 @@ def main() -> int:
     test_direction_by_numbering_plan()
     test_peer_decision_table()
     test_internal_call_is_skipped()
+    test_an_internal_call_can_be_uploaded()
     test_transfer_makes_two_legs()
     test_a_leg_that_is_bridged_again_is_recorded()
     test_the_files_of_a_failed_leg_are_removed()

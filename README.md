@@ -179,6 +179,7 @@ chmod 750 /var/spool/asterisk/monitor
 | `detection.peer_number_ranges` | the number range of your extension peers, e.g. `["00401-00999"]` |
 | `detection.peer_outbound_digit_lengths` | the length of the dialled number that means "the call went out" |
 | `detection.peer_internal_digit_lengths` | the length of the dialled number that means "an internal call" |
+| `detection.upload_internal_calls` | `true` = a call that stays inside the PBX is recorded and uploaded like every other call |
 | `recording.directory` | the directory of the recorder — the recordings are written there and looked for there |
 | `recording.use_absolute_paths` | `true` = Asterisk gets the full path of the files, so it writes them into `recording.directory` |
 | `recording.asterisk_conf` | empty = the monitored directory of the PBX is not looked at; set a path to look there too |
@@ -386,6 +387,23 @@ An internal call is detected and recorded, but it is never sent to MANGO:
 the recording files are deleted, **nothing is written into the calls table**,
 and the audit log says `"skipped": true`.
 
+**An internal call can be uploaded all the same.** With
+
+```yaml
+detection:
+  upload_internal_calls: true
+```
+
+a call that stays inside the PBX is recorded, written into the calls table
+and uploaded like every other call. Every bridge of the call then gets its
+own recording (with `recording.split_on_transfer: true`): the employee of
+the detection table talks to a colleague, the call is transferred and the
+colleague comes back — three bridges, three recordings, three uploads.
+
+The speech recognition then hears the colleague of the employee as well: the
+recording of the bridge with the colleague contains both voices. That is the
+price of the option.
+
 The number that was dialled is the `DialString` of the `Dial` event —
 `Dial(SIP/1010)` gives `1010`, `Dial(SIP/sev_porno/89110840162)` gives
 `sev_porno/89110840162`. When the dialplan dials the **access code** of a
@@ -462,7 +480,8 @@ the call and is ignored:
 
 A trunk always wins: when the call has a trunk among its channels, it left
 the PBX, whatever else the dialplan did with it. A call that stays inside the
-PBX (the far end is an extension of yours) is internal and is never uploaded.
+PBX (the far end is an extension of yours) is internal and is never uploaded —
+unless `detection.upload_internal_calls` is on.
 
 ```yaml
 recording:
@@ -1114,7 +1133,7 @@ longer.
 | `upload failed ... HTTP 413` | the file is over the 100 MB limit, or the call was longer than 30 min |
 | every upload answers `HTTP 401` | see [HTTP 401: what it really means](#http-401-what-it-really-means) — it is the authorisation layer: wrong key/salt, a source IP that is not allowed, or the block after an invalid request |
 | no recording at all | `start_on: answered` and the channel never reaches state 4 → try `start_on: created` |
-| the call is detected but never uploaded | it was an internal call: the first channel is a peer and the dialled number is short (`detection.peer_internal_digit_lengths`) |
+| the call is detected but never uploaded | it was an internal call: the first channel is a peer and the dialled number is short (`detection.peer_internal_digit_lengths`) — `detection.upload_internal_calls: true` uploads it all the same |
 | the direction is wrong for some calls | look at `direction_source` in the audit log, it names the rule that decided |
 | `MANGO returned an empty staff list` | the endpoint answered without employees — try `--json` to see the raw answer |
 

@@ -2157,8 +2157,10 @@ class RecorderService:
     def _internal_call(self, session: CallSession) -> Optional[Tuple[str, str]]:
         """The call goes from one of our extensions to another one.
 
-        The employee called a colleague: the call is internal, it is never
-        uploaded and it does not belong into the calls table.
+        The employee called a colleague: the call is internal.  It is not
+        uploaded and it does not belong into the calls table - unless
+        ``detection.upload_internal_calls`` is on, then it is recorded and
+        uploaded like every other call.
         """
 
         origin = session.origin or self._find_origin(session)
@@ -2172,13 +2174,17 @@ class RecorderService:
         dialled = self._dialled_extension(session)
         if not dialled or not self._is_our_extension(dialled):
             return None
-        session.skip = True
-        session.skip_reason = (
-            f"internal call: the dialled number {dialled} is one of our extensions"
-        )
         # the number that was dialled is the far end of the call
         session.to_number = dialled
-        return "IN", "ami:origin:internal:internal"
+        if not self.cfg.detection.upload_internal_calls:
+            session.skip = True
+            session.skip_reason = (
+                f"internal call: the dialled number {dialled} is one of our extensions"
+            )
+            return "IN", "ami:origin:internal:internal"
+        # the call is uploaded all the same: the employee placed the call
+        # to a colleague
+        return "OUT", "ami:origin:internal"
 
     def _peer_decision(self, session: CallSession) -> Optional[Tuple[str, str]]:
         """The direction of a call whose first channel is an extension peer.
@@ -2195,11 +2201,14 @@ class RecorderService:
             return "OUT", "ami:origin:peer:outbound"
 
         if length and length in detection.peer_internal_digit_lengths:
-            session.skip = True
-            session.skip_reason = (
-                f"internal call: the dialled number {dialled} has {length} digits"
-            )
-            return "IN", "ami:origin:peer:internal"
+            if not detection.upload_internal_calls:
+                session.skip = True
+                session.skip_reason = (
+                    f"internal call: the dialled number {dialled} has {length} digits"
+                )
+                return "IN", "ami:origin:peer:internal"
+            # the call is uploaded all the same: the employee placed the call
+            return "OUT", "ami:origin:peer:internal"
 
         if not session.direction_source:
             self.log.warning(
@@ -2295,11 +2304,15 @@ class RecorderService:
             return None
         if far and self._looks_like_network(far) is not True:
             # the call did not leave the PBX: it is an internal call
-            session.skip = True
-            session.skip_reason = (
-                f"internal call: the far end {far} is not a network channel"
-            )
-            return "IN", "ami:channel:internal"
+            if not self.cfg.detection.upload_internal_calls:
+                session.skip = True
+                session.skip_reason = (
+                    f"internal call: the far end {far} is not a network channel"
+                )
+                return "IN", "ami:channel:internal"
+            # the call is uploaded all the same: the role of the described
+            # channel says where it came from
+            return role, "ami:channel:role"
         return role, "ami:channel:role"
 
     def _linkedid_decision(self, session: CallSession) -> Optional[Tuple[str, str]]:
@@ -2310,8 +2323,8 @@ class RecorderService:
         came in from the network, any other channel means the employee
         placed the call.  The far end says whether the call left the PBX:
         a network channel means it did, a channel of the detection table
-        means the call stayed inside - an internal call, which is never
-        uploaded.
+        means the call stayed inside - an internal call, which is not
+        uploaded (``detection.upload_internal_calls`` turns that off).
 
         **Only the channels we care about count**: the ones of the
         detection table and the ones of the network.  The Local channels
@@ -2355,11 +2368,23 @@ class RecorderService:
 
         if internal:
             # the call did not leave the PBX: it is an internal call
-            session.skip = True
-            session.skip_reason = (
-                f"internal call: the far end {internal} is not a network channel"
+            if not self.cfg.detection.upload_internal_calls:
+                session.skip = True
+                session.skip_reason = (
+                    f"internal call: the far end {internal} is not a network channel"
+                )
+                return "IN", "ami:linkedid:internal"
+            # the call is uploaded all the same: the direction comes from
+            # the leg the call came from
+            self.log.info(
+                "%s is an internal call (the far end %s is one of our own "
+                "channels): it is recorded and uploaded all the same",
+                session.channel,
+                internal,
             )
-            return "IN", "ami:linkedid:internal"
+            if self._looks_like_network(origin) is True:
+                return "IN", "ami:linkedid:internal"
+            return "OUT", "ami:linkedid:internal"
 
         if self._looks_like_network(origin) is True:
             return "IN", "ami:linkedid:network"

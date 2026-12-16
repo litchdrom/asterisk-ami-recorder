@@ -255,6 +255,12 @@ class DetectionConfig:
     #               direction, and a far end that is not a network channel
     #               means an internal call (skipped, never uploaded)
     direction_rule: str = "origin"
+    # A call that stays inside the PBX (both ends are our own channels) is
+    # an internal call: it is not written into the calls table and not
+    # uploaded.  With this on it is recorded and uploaded like every other
+    # call - the speech recognition then hears the colleague of the
+    # employee as well.
+    upload_internal_calls: bool = False
     # Channels that carry calls from the network.  Used by the "origin" rule.
     network_channel_patterns: tuple = (
         "SIP/trunk*",
