@@ -407,6 +407,10 @@ class RecorderService:
         # forwards the calls of an employee to his cellphone - the number
         # that is dialled is one of ours and the call is internal.
         self._our_numbers: Set[str] = set()
+        # What Asterisk says about the channels of the PBX: the exten,
+        # the context, the bridge and the linkedid of every channel.  It
+        # is refreshed every `detection.snapshot_interval` seconds.
+        self.channels: Dict[str, Dict[str, str]] = {}
         self._tasks: set = set()
 
     # ------------------------------------------------------------- lifecycle
@@ -458,6 +462,9 @@ class RecorderService:
 
         worker = asyncio.ensure_future(self._maintenance_loop())
         retry_worker = asyncio.ensure_future(self._retry_loop())
+        snapshot_worker = None
+        if int(self.cfg.detection.snapshot_interval) > 0:
+            snapshot_worker = asyncio.ensure_future(self._snapshot_loop())
         try:
             while True:
                 await asyncio.sleep(3600)
@@ -466,6 +473,8 @@ class RecorderService:
         finally:
             worker.cancel()
             retry_worker.cancel()
+            if snapshot_worker is not None:
+                snapshot_worker.cancel()
             await self._drain()
             if self.manager is not None:
                 self.manager.close()
@@ -996,12 +1005,21 @@ class RecorderService:
             errors=list(session.errors),
         )
 
-    async def _send_action(self, action: Dict[str, str]):
-        """Send an AMI action and wait for the answer of Asterisk."""
+    async def _send_action(self, action: Dict[str, str], as_list: bool = False):
+        """Send an AMI action and wait for the answer of Asterisk.
+
+        With ``as_list`` the answer is the list of the messages of the
+        action - an action that answers with a series of events (the
+        channels of the PBX) needs it.
+        """
 
         if self.manager is None:
             raise RuntimeError("no AMI connection")
         timeout = max(1.0, float(self.cfg.ami.action_timeout))
+        if as_list:
+            return await asyncio.wait_for(
+                self.manager.send_action(action, as_list=True), timeout=timeout
+            )
         return await asyncio.wait_for(self.manager.send_action(action), timeout=timeout)
 
     async def _stop_recording(self, session: CallSession) -> None:
@@ -1201,6 +1219,20 @@ class RecorderService:
         session = self.sessions.get(channel)
         if session is None:
             return
+        # The CDR is what Asterisk thinks of the call: it is the
+        # calibration of the numbers and of the direction.
+        self.log.info(
+            "the CDR of %s: src=%s dst=%s exten=%s context=%s linkedid=%s "
+            "disposition=%s duration=%s",
+            channel,
+            _header_any(message, "Source", "CallerIDNum") or "?",
+            _header_any(message, "Destination", "Called") or "?",
+            _header(message, "Exten") or "?",
+            _header(message, "Context") or "?",
+            _header(message, "Linkedid") or "?",
+            _header(message, "Disposition") or "?",
+            _header(message, "Duration") or "?",
+        )
         self.log.info("the CDR of %s arrived, the call is over", channel)
         await self._stop_recording(session)
         self._finish_leg(session)
@@ -1444,6 +1476,8 @@ class RecorderService:
                 session.leg,
                 ", ".join(session.files.values()),
             )
+            # what Asterisk says about the channel and the call it is in
+            self._log_call_picture(session)
             if not session.mixmonitor_id:
                 self.log.warning(
                     "Asterisk did not answer with the id of the recorder on %s "
@@ -3013,6 +3047,129 @@ class RecorderService:
                     self.log.warning("cannot delete %s: %s", wav, exc)
             else:
                 self.log.error("retry failed for the call %s: %s", row.id, result.error)
+
+    async def _snapshot_loop(self) -> None:
+        """Ask Asterisk what the channels of the PBX look like.
+
+        The answer ("CoreShowChannel" events) says for every channel its
+        exten, its context, its bridge and its linkedid.  The linkedid
+        groups the channels into the calls and the bridge says who talks
+        to whom - the recorder knows more about a call than the events it
+        happens to see.
+        """
+
+        interval = max(5, int(self.cfg.detection.snapshot_interval))
+        first = True
+        while True:
+            try:
+                # the first snapshot comes a moment after the start: the
+                # manager needs a second to log in
+                await asyncio.sleep(5 if first else interval)
+                first = False
+                if self.manager is None:
+                    continue
+                messages = await self._send_action(
+                    {"Action": "CoreShowChannels", "ActionID": uuid.uuid4().hex},
+                    as_list=True,
+                )
+                self._read_snapshot(messages)
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                self.log.exception("cannot read the channels of the PBX")
+
+    def _read_snapshot(self, messages) -> None:
+        """The channels of the PBX, as Asterisk sees them right now."""
+
+        channels: Dict[str, Dict[str, str]] = {}
+        complete = False
+        for message in messages or ():
+            event = _header(message, "Event")
+            if event == "CoreShowChannelsComplete":
+                complete = True
+                continue
+            if event != "CoreShowChannel":
+                continue
+            channel = _clean(_header(message, "Channel"))
+            if not channel:
+                continue
+            channels[channel] = {
+                "caller_id": _clean(_header(message, "CallerIDNum")),
+                "connected_line": _clean(_header(message, "ConnectedLineNum")),
+                "context": _clean(_header(message, "Context")),
+                "exten": _clean(_header(message, "Exten")),
+                "uniqueid": _header(message, "Uniqueid"),
+                "linkedid": _header(message, "Linkedid"),
+                "bridge": _header_any(message, "BridgeId", "BridgedChannelUniqueID"),
+                "bridged": _clean(_header_any(message, "BridgedChannel", "BridgeName")),
+                "application": _clean(_header(message, "Application")),
+                "application_data": _clean(_header(message, "ApplicationData")),
+                "state": _header(message, "ChannelState"),
+            }
+        if not complete:
+            # an incomplete answer: the old snapshot is better than a
+            # half written one
+            return
+        self.channels = channels
+        self.log.debug("the PBX has %d channel(s)", len(channels))
+
+    def _call_channels(self, linkedid: str) -> List[str]:
+        """All the channels of a call.
+
+        The events show the channels the recorder happens to see, the
+        snapshot of the PBX shows all of them: the **linkedid** groups
+        them into the calls.
+        """
+
+        channels = list(self.call_legs.get(linkedid) or [])
+        for channel, fields in self.channels.items():
+            if fields.get("linkedid") == linkedid and channel not in channels:
+                channels.append(channel)
+        return channels
+
+    def _bridge_partner(self, channel: str) -> str:
+        """The other channel of the bridge the given channel is in."""
+
+        fields = self.channels.get(channel) or {}
+        bridge = fields.get("bridge") or ""
+        if bridge:
+            for other, other_fields in self.channels.items():
+                if other != channel and other_fields.get("bridge") == bridge:
+                    return other
+        return fields.get("bridged") or ""
+
+    def _log_call_picture(self, session: CallSession) -> None:
+        """What Asterisk says about the channels of the call.
+
+        The exten and the context of the channel, the other side of its
+        bridge and the channels of the call - the picture that tells a
+        forwarded call from a customer call.
+        """
+
+        channel = session.channel
+        fields = self.channels.get(channel) or {}
+        if not fields:
+            return
+        linkedid = session.linkedid or fields.get("linkedid", "")
+        self.log.info(
+            "%s: exten=%s context=%s linkedid=%s bridge=%s",
+            channel,
+            fields.get("exten") or "?",
+            fields.get("context") or "?",
+            linkedid or "?",
+            fields.get("bridge") or "?",
+        )
+        partner = self._bridge_partner(channel)
+        if partner:
+            self.log.info("%s: the other side of the bridge is %s", channel, partner)
+        channels = self._call_channels(linkedid)
+        if channels:
+            self.log.info(
+                "%s: the call has %d channel(s): %s",
+                channel,
+                len(channels),
+                ", ".join(channels),
+            )
 
     async def _maintenance_loop(self) -> None:
         while True:

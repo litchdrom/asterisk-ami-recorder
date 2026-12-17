@@ -85,6 +85,11 @@ detection:
   # is an internal call: it is not uploaded, but it is tracked in the calls
   # table (status "skipped").  A range is written as "78126454060-78126454070".
   internal_numbers: []
+  # How often the recorder asks Asterisk for the channels of the PBX (the
+  # "CoreShowChannels" action).  The answer says for every channel its
+  # exten, its context, its bridge and its linkedid - the linkedid groups
+  # the channels into the calls.  0 = never ask.
+  snapshot_interval: 15
   network_channel_patterns:                        # your trunks / PSTN endpoints
     - "SIP/isp*"                                   # SIP/isp0 ... SIP/isp40
     - "PJSIP/isp*"

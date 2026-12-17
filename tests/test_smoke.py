@@ -68,7 +68,7 @@ class FakeManager:
     def close(self):
         return None
 
-    async def send_action(self, action):
+    async def send_action(self, action, as_list=None):
         self.actions.append(dict(action))
         if action.get("Action") == "MixMonitor":
             # Asterisk answers with the id of the recorder when the "i"
@@ -80,7 +80,78 @@ class FakeManager:
                     "MixMonitorID": "0x55f1a2b3c4d5",
                 }
             )
+        if action.get("Action") == "CoreShowChannels":
+            messages = [
+                Message(
+                    {
+                        "Event": "CoreShowChannel",
+                        "Channel": "SIP/00687-0000809f",
+                        "Context": "karex_170",
+                        "Exten": "387",
+                        "Uniqueid": "1797511007.61937",
+                        "Linkedid": "1797511007.61937",
+                        "BridgeId": "bridge-1",
+                        "CallerIDNum": "84992363467",
+                        "ConnectedLineNum": "74955892709",
+                        "Application": "Dial",
+                        "ApplicationData": "SIP/sev_porno/84992363467",
+                    }
+                ),
+                Message(
+                    {
+                        "Event": "CoreShowChannel",
+                        "Channel": "SIP/sev_porno-00008048",
+                        "Context": "sev_porno_in",
+                        "Exten": "1",
+                        "Uniqueid": "1797511007.61938",
+                        "Linkedid": "1797511007.61937",
+                        "BridgeId": "bridge-1",
+                        "CallerIDNum": "84992363467",
+                    }
+                ),
+                Message({"Event": "CoreShowChannelsComplete"}),
+            ]
+            return messages if as_list else messages[0]
         return Message({"Response": "Success", "Message": "Started"})
+
+
+def test_the_pbx_snapshot_groups_the_channels_of_a_call() -> None:
+    """The linkedid groups the channels of a call, the bridge the peers.
+
+    The recorder asks Asterisk for the channels of the PBX (the
+    "CoreShowChannels" action): the answer says for every channel its
+    exten, its context, its bridge and its linkedid.  The linkedid is the
+    main id of a call - it groups the channels into the calls.
+    """
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _config(Path(tmp))
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+
+            messages = await service._send_action(
+                {"Action": "CoreShowChannels", "ActionID": "1"}, as_list=True
+            )
+            service._read_snapshot(messages)
+
+            # the channels of the PBX are known
+            assert "SIP/00687-0000809f" in service.channels, service.channels
+            # the exten of the channel is the extension of the employee
+            assert service.channels["SIP/00687-0000809f"]["exten"] == "387"
+            # the linkedid groups the channels into the call
+            channels = service._call_channels("1797511007.61937")
+            assert len(channels) == 2, channels
+            # the bridge says who talks to whom
+            assert (
+                service._bridge_partner("SIP/00687-0000809f")
+                == "SIP/sev_porno-00008048"
+            )
+            # the action went to Asterisk
+            assert service.manager.actions[-1]["Action"] == "CoreShowChannels"
+
+    asyncio.run(scenario())
+    print("ok  the pbx snapshot groups the channels of a call")
 
 
 def test_raw_to_wav() -> None:
@@ -5829,6 +5900,7 @@ def test_the_retry_does_not_upload_a_call_that_is_being_uploaded() -> None:
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     test_raw_to_wav()
+    test_the_pbx_snapshot_groups_the_channels_of_a_call()
     test_merge_stereo()
     test_channel_matching()
     test_payload()

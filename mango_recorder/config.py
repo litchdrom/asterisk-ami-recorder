@@ -292,6 +292,11 @@ class DetectionConfig:
     # belong into the diary of the customer calls - but it is tracked in
     # the calls table.  A range is written as "78126454060-78126454070".
     internal_numbers: tuple = ()
+    # How often the recorder asks Asterisk for the channels of the PBX
+    # (the "CoreShowChannels" action).  The answer says for every channel
+    # its exten, its context, its bridge and its linkedid - the linkedid
+    # groups the channels into the calls.  0 = never ask.
+    snapshot_interval: int = 15
     # Channels that carry calls from the network.  Used by the "origin" rule.
     network_channel_patterns: tuple = (
         "SIP/trunk*",

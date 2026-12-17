@@ -181,6 +181,7 @@ chmod 750 /var/spool/asterisk/monitor
 | `detection.peer_internal_digit_lengths` | the length of the dialled number that means "an internal call" |
 | `detection.upload_internal_calls` | `true` = a call that stays inside the PBX is recorded and uploaded like every other call |
 | `detection.internal_numbers` | the numbers of **your own lines** that the recorder has not seen yet (the mobiles the office forwards the calls of an employee to): a call to one of them is an internal call — not uploaded, but tracked |
+| `detection.snapshot_interval` | how often the recorder asks Asterisk for the channels of the PBX (`CoreShowChannels`): the exten, the context, the bridge and the linkedid of every channel — 0 = never ask |
 | `recording.directory` | the directory of the recorder — the recordings are written there and looked for there |
 | `recording.use_absolute_paths` | `true` = Asterisk gets the full path of the files, so it writes them into `recording.directory` |
 | `recording.asterisk_conf` | empty = the monitored directory of the PBX is not looked at; set a path to look there too |
@@ -559,6 +560,41 @@ The check comes before every other rule: a call to one of your own lines is
 never a customer call, whatever the channel or the rule says. It also wins
 over `detection.upload_internal_calls`: that option is about the calls that
 stay **inside** the PBX, a call to the mobile of a colleague leaves it.
+
+#### The picture of a call: what Asterisk says about the channels
+
+The recorder asks Asterisk for the channels of the PBX every
+`detection.snapshot_interval` seconds (the `CoreShowChannels` action). The
+answer is one `CoreShowChannel` event per channel, and it says more than the
+events of a single channel do:
+
+| header | what it is |
+|---|---|
+| `Exten`, `Context` | the dialplan extension the channel is running, the context it runs in |
+| `Linkedid` | the main id of the call — it groups the channels into the calls |
+| `BridgeId` | the bridge the channel is in — the other side of it is the peer |
+| `Application`, `ApplicationData` | what the channel is doing (`Dial` and the number it dialled) |
+| `CallerIDNum`, `ConnectedLineNum` | the numbers the two ends see |
+
+The recorder logs the picture of every call it records:
+
+```
+INFO SIP/00687-0000809f: exten=387 context=karex_170 linkedid=1797511007.61937 bridge=bridge-1
+INFO SIP/00687-0000809f: the other side of the bridge is SIP/sev_porno-00008048
+INFO SIP/00687-0000809f: the call has 3 channel(s): SIP/sev_porno-00008048, Local/316@karex_main-00000487;2, SIP/00687-0000809f
+```
+
+The **linkedid** is the key: it groups the channels of one call, also the
+ones the recorder never saw an event for (the trunk leg, the Local channels
+of an IVR). The bridge says who talks to whom.
+
+The `Cdr` event is the calibration — Asterisk's own view of the finished
+call:
+
+```
+INFO the CDR of SIP/00687-0000809f: src=84992363467 dst=74955892709 exten=387 context=karex_170 linkedid=1797511007.61937 disposition=NO ANSWER duration=51
+```
+
 
 ### Where the recordings are looked for
 
