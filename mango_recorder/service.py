@@ -2431,6 +2431,25 @@ class RecorderService:
             return role, "ami:channel:role"
         return role, "ami:channel:role"
 
+    def _origin_channel(self, linkedid: str, ends: List[str]) -> str:
+        """The channel the call came from.
+
+        The linkedid of a call is the uniqueid of its **oldest** channel:
+        the channel whose uniqueid is the linkedid is the leg the call
+        came from.  Without the snapshot of the PBX the first channel of
+        the events is the best guess - the events of two channels do not
+        always arrive in the order the channels appeared.
+        """
+
+        if linkedid:
+            for channel, fields in self.channels.items():
+                if (
+                    fields.get("linkedid") == linkedid
+                    and fields.get("uniqueid") == linkedid
+                ):
+                    return channel
+        return ends[0] if ends else ""
+
     def _linkedid_decision(self, session: CallSession) -> Optional[Tuple[str, str]]:
         """The direction and the kind of a call, decided by its channels.
 
@@ -2460,7 +2479,7 @@ class RecorderService:
             return None
 
         # where the call came from: the first channel of the call
-        origin = ends[0]
+        origin = self._origin_channel(session.linkedid, ends)
 
         # the far end: a trunk means the call left the PBX, a channel of
         # ours means it stayed inside.  Every other channel is the middle

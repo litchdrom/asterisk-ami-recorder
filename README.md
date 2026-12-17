@@ -588,6 +588,12 @@ The **linkedid** is the key: it groups the channels of one call, also the
 ones the recorder never saw an event for (the trunk leg, the Local channels
 of an IVR). The bridge says who talks to whom.
 
+The linkedid is also the **uniqueid of the oldest channel** of the call — so
+the channel whose uniqueid is the linkedid is the leg the call came from.
+That is exact, where "the first channel of the events" is only a guess: the
+events of two channels do not always arrive in the order the channels
+appeared. The `linkedid` rule of the direction uses it.
+
 The `Cdr` event is the calibration — Asterisk's own view of the finished
 call:
 

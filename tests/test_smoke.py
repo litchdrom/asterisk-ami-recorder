@@ -88,7 +88,7 @@ class FakeManager:
                         "Channel": "SIP/00687-0000809f",
                         "Context": "karex_170",
                         "Exten": "387",
-                        "Uniqueid": "1797511007.61937",
+                        "Uniqueid": "1797511007.61938",
                         "Linkedid": "1797511007.61937",
                         "BridgeId": "bridge-1",
                         "CallerIDNum": "84992363467",
@@ -103,7 +103,9 @@ class FakeManager:
                         "Channel": "SIP/sev_porno-00008048",
                         "Context": "sev_porno_in",
                         "Exten": "1",
-                        "Uniqueid": "1797511007.61938",
+                        # the trunk is the oldest channel of the call: its
+                        # uniqueid is the linkedid
+                        "Uniqueid": "1797511007.61937",
                         "Linkedid": "1797511007.61937",
                         "BridgeId": "bridge-1",
                         "CallerIDNum": "84992363467",
@@ -149,6 +151,15 @@ def test_the_pbx_snapshot_groups_the_channels_of_a_call() -> None:
             )
             # the action went to Asterisk
             assert service.manager.actions[-1]["Action"] == "CoreShowChannels"
+
+            # the linkedid is the uniqueid of the oldest channel: that is
+            # the leg the call came from
+            assert (
+                service._origin_channel(
+                    "1797511007.61937", ["SIP/00687-0000809f"]
+                )
+                == "SIP/sev_porno-00008048"
+            ), "the trunk is the oldest channel of the call"
 
     asyncio.run(scenario())
     print("ok  the pbx snapshot groups the channels of a call")
