@@ -405,6 +405,11 @@ class CallsConfig:
     max_attempts: int = 5
     # How many failed calls are retried in one round.
     retry_batch: int = 20
+    # A call is only retried when its row is at least that old.  The row of
+    # a call is written **before** the upload: a row that is younger than
+    # that belongs to a call that is being uploaded right now, and it must
+    # not be uploaded a second time.
+    retry_min_age_seconds: int = 60
 
 
 @dataclass

@@ -115,6 +115,7 @@ class StoredCall:
     attempts: int
     payload: str  # the exact JSON body that was signed and sent
     error: str = ""  # why the call was not uploaded
+    created_at: object = None  # when the row was written
 
 
 class CallStore:
@@ -450,7 +451,7 @@ class CallStore:
 
         if not self.available:
             return []
-        wanted = ("id", "channel", "wav_file", "attempts", "payload", "error")
+        wanted = ("id", "channel", "wav_file", "attempts", "payload", "error", "created_at")
         columns = self._usable(wanted)
         if "id" not in columns:
             return []
@@ -487,6 +488,7 @@ class CallStore:
                     attempts=int(row.get("attempts") or 0),
                     payload=str(payload or ""),
                     error=str(row.get("error") or ""),
+                    created_at=row.get("created_at"),
                 )
             )
         return stored

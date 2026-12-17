@@ -15,7 +15,7 @@ import struct
 import sys
 import tempfile
 import wave
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List
 
@@ -5391,6 +5391,107 @@ def test_the_leg_that_is_bridged_again_is_written() -> None:
     print("ok  the leg that is bridged again is written")
 
 
+class PendingStore:
+    """A calls table whose rows are waiting for their upload."""
+
+    def __init__(self, rows) -> None:
+        self.rows = rows
+        self.available = True
+        self.finished: List[tuple] = []
+
+    def pending(self, limit: int = 20):
+        return self.rows[:limit]
+
+    def finish(self, call_id, result=None, error=""):
+        self.finished.append((call_id, error))
+
+    def mark_failed(self, call_id, error):
+        self.finished.append((call_id, error))
+
+
+def test_the_retry_does_not_upload_a_call_that_is_being_uploaded() -> None:
+    """A call that is being uploaded is not uploaded a second time.
+
+    The row of a call is written **before** the upload starts: the retry
+    loop must not take such a row, the call would be in the diary twice.
+    A row that is younger than ``calls.retry_min_age_seconds`` belongs to
+    a call that is being uploaded right now.
+    """
+
+    from mango_recorder.calls import StoredCall
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            cfg = _config(directory)
+            service = RecorderService(cfg, LOG)
+
+            def write_wav(name: str) -> None:
+                with wave.open(str(directory / name), "wb") as handle:
+                    handle.setnchannels(1)
+                    handle.setsampwidth(2)
+                    handle.setframerate(8000)
+                    handle.writeframes(struct.pack("<h", 1))
+
+            now = datetime.now(service.tz)
+            for name in ("old.wav", "young.wav", "flying.wav"):
+                write_wav(name)
+
+            old = StoredCall(
+                id=1,
+                channel="SIP/1010-00000001",
+                wav_file="old.wav",
+                attempts=1,
+                payload="{}",
+                error="http 500",
+                created_at=now - timedelta(minutes=10),
+            )
+            young = StoredCall(
+                id=2,
+                channel="SIP/1010-00000002",
+                wav_file="young.wav",
+                attempts=0,
+                payload="{}",
+                error="",
+                created_at=now,
+            )
+            flying = StoredCall(
+                id=3,
+                channel="SIP/1010-00000003",
+                wav_file="flying.wav",
+                attempts=0,
+                payload="{}",
+                error="",
+                created_at=now - timedelta(minutes=10),
+            )
+            store = PendingStore([old, young, flying])
+            service.store = store
+            # the call 3 is being uploaded right now
+            service._in_flight.add(3)
+
+            uploads: List[str] = []
+
+            def fake_upload(path, meta=None, payload=None, json_body=None):
+                uploads.append(Path(path).name)
+                return UploadResult(ok=True, result_code=1000, request_id=1)
+
+            service.mango.upload = fake_upload  # type: ignore[assignment]
+
+            await service._retry_pending()
+
+            # only the old row is uploaded: the young one and the one that
+            # is in flight are left alone
+            assert uploads == ["old.wav"], uploads
+            assert store.finished == [(1, "")], store.finished
+            # the retry released its own row, the call that is being
+            # uploaded is still in flight
+            assert 1 not in service._in_flight, service._in_flight
+            assert 3 in service._in_flight, service._in_flight
+
+    asyncio.run(scenario())
+    print("ok  the retry does not upload a call that is being uploaded")
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     test_raw_to_wav()
@@ -5476,6 +5577,7 @@ def main() -> int:
     test_the_local_channel_of_a_transfer_does_not_end_the_leg()
     test_an_empty_recording_is_not_a_finished_one()
     test_the_leg_that_is_bridged_again_is_written()
+    test_the_retry_does_not_upload_a_call_that_is_being_uploaded()
     print("\nall smoke tests passed")
     return 0
 

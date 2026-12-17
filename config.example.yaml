@@ -197,3 +197,7 @@ calls:
   retry_interval: 300                              # seconds between two upload retries
   max_attempts: 5                                  # how often a call may be uploaded
   retry_batch: 20
+  # The row of a call is written BEFORE the upload: a row that is younger
+  # than this belongs to a call that is being uploaded right now.  Such a
+  # row is not retried - the call would be in the diary twice.
+  retry_min_age_seconds: 60

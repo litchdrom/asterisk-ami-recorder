@@ -192,6 +192,7 @@ chmod 750 /var/spool/asterisk/monitor
 | `recording.stereo_order` | `rx_tx` → track 1 = what the described channel **hears**, track 2 = what it **says** |
 | `recording.keep_files` | **debug switch**: `true` keeps the WAV and the source files |
 | `recording.cleanup_stale_files` | `true` = the files of the former calls are removed when the service starts |
+| `calls.retry_min_age_seconds` | a row of the calls table that is younger than this is not retried — it belongs to a call that is being uploaded right now |
 | `mango.id_field` | `user_id` (subscriber id) or `member_id` (deprecated) |
 | `mango.employee_side` | which track holds the employee: `tx` (it speaks) or `rx` (it hears) |
 | `mango.member_channel` | `auto` (derived from `employee_side`), or `1` / `-1` |
@@ -826,6 +827,20 @@ not only a log — it makes the upload **durable**:
   `calls.max_attempts`;
 * `request_id` is the id of the MANGO recognition job, so the result can be
   looked up later.
+
+The row is written before the upload, so the retry loop must not take a row
+that belongs to a call that is being uploaded right now — the call would be in
+the diary **twice**. Two guards keep that apart:
+
+* a row whose id is in flight (the upload of the call is running) is skipped;
+* a row that is younger than `calls.retry_min_age_seconds` (60 by default) is
+  skipped as well: a row that fresh belongs to a call that is being uploaded
+  right now.
+
+```yaml
+calls:
+  retry_min_age_seconds: 60       # a younger row is not retried
+```
 
 Both tables are named in the configuration, so the schema does not have to be
 `asterisk`:

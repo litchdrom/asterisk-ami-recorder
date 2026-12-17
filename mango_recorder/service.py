@@ -399,6 +399,9 @@ class RecorderService:
         # When the service was started: the files of the former calls are
         # older than this.
         self.started_at = time.time()
+        # The calls that are being uploaded right now: the retry loop must
+        # not pick them up, the call would be uploaded twice.
+        self._in_flight: Set[int] = set()
         self._tasks: set = set()
 
     # ------------------------------------------------------------- lifecycle
@@ -1502,6 +1505,11 @@ class RecorderService:
                 session.channel,
                 getattr(self.store, "table_name", "detectionm_calls"),
             )
+        else:
+            # The row is written **before** the upload: the retry loop must
+            # not pick it up while the call is being uploaded, the call
+            # would be uploaded twice.
+            self._in_flight.add(call_id)
         return call_id
 
     async def _finalize_leg(
@@ -1644,6 +1652,10 @@ class RecorderService:
             if call_id:
                 await asyncio.to_thread(self.store.finish, call_id, result, str(exc))
         finally:
+            # The call is not being uploaded any more: the retry loop may
+            # take its row now (it is "done" or "failed" by then).
+            if call_id is not None:
+                self._in_flight.discard(call_id)
             self._cleanup(session, leg, wav_path, keep_wav=keep_wav)
             self._audit(session, leg, result, call_id)
             self._close_leg(session, leg)
@@ -2767,6 +2779,29 @@ class RecorderService:
             except Exception:
                 self.log.exception("error in the retry loop")
 
+    def _row_age_seconds(self, row) -> Optional[float]:
+        """How old the row of a call is, in seconds.
+
+        The row is written in the timezone of the recorder - the same
+        timezone the recorder writes its own timestamps in.  A table
+        without the column gives no age: the row is then treated as an
+        old one.
+        """
+
+        created = getattr(row, "created_at", None)
+        if created is None:
+            return None
+        if isinstance(created, str):
+            try:
+                created = datetime.fromisoformat(created)
+            except ValueError:
+                return None
+        if not isinstance(created, datetime):
+            return None
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=self.tz)
+        return (datetime.now(self.tz) - created).total_seconds()
+
     async def _retry_pending(self) -> None:
         """Retry every pending or failed call that still has its WAV."""
 
@@ -2783,6 +2818,28 @@ class RecorderService:
             self.store.pending, self.cfg.calls.retry_batch
         )
         for row in rows:
+            if row.id in self._in_flight:
+                # The call is being uploaded right now: a second upload of
+                # the same call puts it into the diary twice.
+                self.log.info(
+                    "the call %s is being uploaded right now, it is not retried",
+                    row.id,
+                )
+                continue
+
+            age = self._row_age_seconds(row)
+            if age is not None and age < self.cfg.calls.retry_min_age_seconds:
+                # The row of a call is written **before** the upload: a row
+                # that is younger than that belongs to a call that is
+                # being uploaded right now (or to one that has just
+                # failed - it will be retried in the next round).
+                self.log.info(
+                    "the call %s is %d s old, it is not retried yet",
+                    row.id,
+                    int(age),
+                )
+                continue
+
             wav = Path(self.cfg.recording.directory) / row.wav_file
             if not row.wav_file or not wav.exists():
                 # The call cannot be uploaded: the file is gone.  The error
@@ -2801,10 +2858,16 @@ class RecorderService:
             self.log.info(
                 "retrying the upload of the call %s (%s)", row.id, row.channel
             )
-            result = await asyncio.to_thread(
-                self.mango.upload, wav, None, None, row.payload
-            )
-            await asyncio.to_thread(self.store.finish, row.id, result)
+            # The row is marked as being uploaded: another round of the
+            # retry must not take it again.
+            self._in_flight.add(row.id)
+            try:
+                result = await asyncio.to_thread(
+                    self.mango.upload, wav, None, None, row.payload
+                )
+                await asyncio.to_thread(self.store.finish, row.id, result)
+            finally:
+                self._in_flight.discard(row.id)
             if result.ok:
                 self.log.info(
                     "retry ok for the call %s (request_id=%s)", row.id, result.request_id
