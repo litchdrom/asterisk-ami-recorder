@@ -311,6 +311,14 @@ above — employee 307 talking to the number 00607 — `from` is `307` and `to` 
 `to` is the number of the described channel (the number that was dialled to
 reach it).
 
+**The numbers of a call come from the dial edges of that call.** The recorder
+sees the dial edges of the whole PBX — an edge of another call must not decide
+the numbers of this one. An inbound call that followed an outbound one used to
+take the number the outbound call dialled as its own `to`: the customer called
+himself. The edges are therefore selected by the **linkedid** of the call
+(`_call_edges`); when the linkedid of a call is not known, only the edges of
+the described channel are used.
+
 The audit record always shows how the answer was reached:
 
 ```json

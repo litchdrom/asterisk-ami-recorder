@@ -2069,11 +2069,13 @@ class RecorderService:
             return "local:" + base_channel(channel)
         return channel
 
-    def _leg_upstream(self, leg: str) -> set:
+    def _leg_upstream(self, leg: str, edges=None) -> set:
         """The legs that dialled this leg."""
 
         parents = set()
-        for source, destination, _caller, _connected, _dialstring in self.dial_edges:
+        for source, destination, _caller, _connected, _dialstring in (
+            self.dial_edges if edges is None else edges
+        ):
             if self._leg(destination) == leg:
                 parents.add(self._leg(source))
         return parents
@@ -2082,11 +2084,12 @@ class RecorderService:
         """Walk the call graph upstream to the leg the call came from."""
 
         leg = self._leg(session.channel)
+        edges = self._call_edges(session)
         visited = set()
         current = leg
         while current and current not in visited:
             visited.add(current)
-            parents = self._leg_upstream(current)
+            parents = self._leg_upstream(current, edges)
             if not parents:
                 return current
             current = sorted(parents)[0]
@@ -2193,6 +2196,39 @@ class RecorderService:
             return "extension"
         return "unknown"
 
+    def _call_edges(self, session: CallSession) -> List[Tuple[str, str, str, str, str]]:
+        """The dial edges that belong to the call of the session.
+
+        The recorder sees the dial edges of the whole PBX.  The edges of
+        another call must not decide the numbers of this one: the "to"
+        number of an inbound call was the number an earlier call dialled.
+        """
+
+        channel = self._leg(session.channel)
+        own = [
+            edge
+            for edge in self.dial_edges
+            if self._leg(edge[0]) == channel or self._leg(edge[1]) == channel
+        ]
+        linkedid = session.linkedid or ""
+        if not linkedid:
+            return own
+        legs = set(self.call_legs.get(linkedid) or [])
+        edges: List[Tuple[str, str, str, str, str]] = []
+        for edge in self.dial_edges:
+            source, destination = edge[0], edge[1]
+            if source in legs or destination in legs:
+                edges.append(edge)
+                continue
+            for name in (source, destination):
+                info = self.channel_info.get(name) or {}
+                if info.get("linkedid", "") == linkedid:
+                    edges.append(edge)
+                    break
+        # Nothing is known about the call: the edges of the channel
+        # itself are the best that is known.
+        return edges or own
+
     def _dialled_number(self, session: CallSession) -> str:
         """The number that was dialled to reach the far end of the call.
 
@@ -2211,7 +2247,9 @@ class RecorderService:
             return terminal
         # The channel that placed the call: the far end of that edge is the
         # number that was dialled (DestCallerIDNum of the dial event).
-        for source, _destination, _caller, connected, _dialstring in self.dial_edges:
+        for source, _destination, _caller, connected, _dialstring in self._call_edges(
+            session
+        ):
             if self._leg(source) == self._leg(session.channel) and connected:
                 return connected
         return session.connected_line or ""
@@ -2229,7 +2267,7 @@ class RecorderService:
 
         channel = self._leg(session.channel)
         for source, destination, _caller, _connected, dialstring in reversed(
-            self.dial_edges
+            self._call_edges(session)
         ):
             if not dialstring:
                 continue
@@ -2366,12 +2404,13 @@ class RecorderService:
         """
 
         channel = self._leg(session.channel)
+        edges = self._call_edges(session)
         dialled = {
             self._leg(destination)
-            for _source, destination, _caller, _connected, _dialstring in self.dial_edges
+            for _source, destination, _caller, _connected, _dialstring in edges
         }
         far = ""
-        for source, destination, _caller, _connected, _dialstring in self.dial_edges:
+        for source, destination, _caller, _connected, _dialstring in edges:
             if self._leg(source) == channel:
                 candidate = destination
             elif self._leg(destination) == channel:
@@ -2593,14 +2632,16 @@ class RecorderService:
         called us.
         """
 
+        channel = self._leg(session.channel)
         for source, _destination, _caller, connected, _dialstring in reversed(
-            self.dial_edges
+            self._call_edges(session)
         ):
             if connected != dialled:
                 continue
-            return self._is_our_line(source) and self._leg(
-                source
-            ) == self._leg(session.channel)
+            if self._leg(source) != channel:
+                # another leg dialled that number: it is not our call
+                continue
+            return self._is_our_line(source)
         # no Dial event: the role of the channel in the call decides
         return self._is_our_line(session.channel) and session.dial_direction == "OUT"
 
@@ -2683,11 +2724,10 @@ class RecorderService:
     def _terminal_connected(self, session: CallSession) -> Optional[str]:
         """The connected line of the far end of the call."""
 
-        with_outgoing = {
-            self._leg(source) for source, _, _, _, _ in self.dial_edges
-        }
+        edges = self._call_edges(session)
+        with_outgoing = {self._leg(source) for source, _, _, _, _ in edges}
         terminal = None
-        for _source, destination, _caller, connected, _dialstring in self.dial_edges:
+        for _source, destination, _caller, connected, _dialstring in edges:
             if self._leg(destination) in with_outgoing:
                 continue
             if self._leg(destination) == self._leg(session.channel):

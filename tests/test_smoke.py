@@ -250,6 +250,84 @@ def test_the_pbx_is_asked_on_demand_and_never_polled() -> None:
     print("ok  the pbx is asked on demand and never polled")
 
 
+def test_the_numbers_of_a_call_are_not_taken_from_another_call() -> None:
+    """The dial edges of another call must not decide the numbers.
+
+    The recorder sees the dial edges of the whole PBX.  An inbound call
+    that follows an outbound one took the number the outbound call
+    dialled as its own "to" number - the customer called himself.
+    """
+
+    from mango_recorder.service import CallSession
+
+    cfg = _config(Path("."))
+    service = RecorderService(cfg, LOG)
+    service.table.rows = [
+        DetectionRow(channel="SIP/1010", crmid=406843260, extension="387")
+    ]
+    row = service.table.rows[0]
+    now = datetime.now(timezone.utc)
+
+    # the employee calls out, the customer calls in
+    out = CallSession(
+        channel="SIP/1010-000000b0",
+        row=row,
+        created_at=now,
+        linkedid="1797532434.367",
+        caller_id="78126007007",
+        from_number="8126007007",
+        to_number="89110840162",
+    )
+    incoming = CallSession(
+        channel="SIP/1010-000000b3",
+        row=row,
+        created_at=now,
+        linkedid="1797532581.370",
+        caller_id="78126007007",
+        from_number="89110840162",
+        to_number="78126007007",
+    )
+    service.sessions[out.channel] = out
+    service.sessions[incoming.channel] = incoming
+
+    # the channels of the two calls
+    service.call_legs["1797532434.367"] = ["SIP/1010-000000b0", "SIP/sev_porno-a"]
+    service.call_legs["1797532581.370"] = ["SIP/1010-000000b3", "SIP/sev_porno-b"]
+    service.channel_info["SIP/sev_porno-a"] = {"linkedid": "1797532434.367"}
+    service.channel_info["SIP/sev_porno-b"] = {"linkedid": "1797532581.370"}
+
+    # the dial edges of the whole PBX
+    service.dial_edges = [
+        (
+            "SIP/1010-000000b0",
+            "SIP/sev_porno-a",
+            "8126007007",
+            "89110840162",
+            "sev_porno/89110840162",
+        ),
+        (
+            "SIP/sev_porno-b",
+            "SIP/1010-000000b3",
+            "89110840162",
+            "78126007007",
+            "",
+        ),
+    ]
+
+    # the outbound call: the number that was dialled
+    assert service._resolve_numbers(out) == ("8126007007", "89110840162")
+
+    # the inbound call: the number that was dialled is our own extension,
+    # not the number the former call dialled
+    assert service._resolve_numbers(incoming) == ("89110840162", "78126007007")
+
+    # the call to one of our own lines was placed by our own line
+    assert service._placed_by_us(out, "89110840162") is True
+    assert service._placed_by_us(incoming, "89110840162") is False
+
+    print("ok  the numbers of a call are not taken from another call")
+
+
 def test_raw_to_wav() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         raw = Path(tmp) / "call.raw"
@@ -5996,6 +6074,7 @@ def test_the_retry_does_not_upload_a_call_that_is_being_uploaded() -> None:
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     test_raw_to_wav()
+    test_the_numbers_of_a_call_are_not_taken_from_another_call()
     test_the_pbx_snapshot_groups_the_channels_of_a_call()
     test_the_pbx_is_asked_on_demand_and_never_polled()
     test_merge_stereo()
