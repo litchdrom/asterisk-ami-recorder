@@ -80,6 +80,11 @@ detection:
   # bridge of the call gets its own recording.  The speech recognition then
   # hears the colleague of the employee as well.
   upload_internal_calls: false
+  # The numbers of YOUR OWN lines: the mobiles the office forwards the calls
+  # of an employee to, the numbers of your colleagues.  A call to one of them
+  # is an internal call: it is not uploaded, but it is tracked in the calls
+  # table (status "skipped").  A range is written as "78126454060-78126454070".
+  internal_numbers: []
   network_channel_patterns:                        # your trunks / PSTN endpoints
     - "SIP/isp*"                                   # SIP/isp0 ... SIP/isp40
     - "PJSIP/isp*"

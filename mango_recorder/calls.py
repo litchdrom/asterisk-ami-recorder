@@ -493,6 +493,39 @@ class CallStore:
             )
         return stored
 
+    def mark_skipped(self, call_id: Optional[int], reason: str) -> None:
+        """Mark a call as skipped: it is tracked, but it is not uploaded.
+
+        The call was never sent to MANGO: the row says why.  The counter of
+        the upload attempts is not touched - there was no attempt.
+        """
+
+        if not call_id:
+            return
+        if not self.available and not self.check():
+            return
+        columns = self._usable(("status", "error", "updated_at"))
+        sets: List[str] = []
+        args: List[Any] = []
+        values = {
+            "status": STATUS_SKIPPED,
+            "error": str(reason)[:512],
+            "updated_at": to_local(datetime.now(timezone.utc), self.tz),
+        }
+        for name in columns:
+            sets.append(f"`{name}` = %s")
+            args.append(values[name])
+        if not sets:
+            return
+        args.append(call_id)
+        try:
+            self._run(
+                f"UPDATE {self._table} SET {', '.join(sets)} WHERE `id` = %s",
+                tuple(args),
+            )
+        except Exception as exc:
+            self._degrade(exc)
+
     def mark_failed(self, call_id: int, error: str) -> None:
         """Mark a call as failed without an upload attempt."""
 

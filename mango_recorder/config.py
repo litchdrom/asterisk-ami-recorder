@@ -261,6 +261,12 @@ class DetectionConfig:
     # call - the speech recognition then hears the colleague of the
     # employee as well.
     upload_internal_calls: bool = False
+    # The numbers of your own lines: the mobiles the office forwards the
+    # calls of an employee to, the numbers your colleagues are reached on.
+    # A call to one of these numbers is an internal call - it does not
+    # belong into the diary of the customer calls - but it is tracked in
+    # the calls table.  A range is written as "78126454060-78126454070".
+    internal_numbers: tuple = ()
     # Channels that carry calls from the network.  Used by the "origin" rule.
     network_channel_patterns: tuple = (
         "SIP/trunk*",

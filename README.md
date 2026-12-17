@@ -180,6 +180,7 @@ chmod 750 /var/spool/asterisk/monitor
 | `detection.peer_outbound_digit_lengths` | the length of the dialled number that means "the call went out" |
 | `detection.peer_internal_digit_lengths` | the length of the dialled number that means "an internal call" |
 | `detection.upload_internal_calls` | `true` = a call that stays inside the PBX is recorded and uploaded like every other call |
+| `detection.internal_numbers` | the numbers of **your own lines** (the mobiles the office forwards the calls of an employee to): a call to one of them is an internal call — not uploaded, but tracked |
 | `recording.directory` | the directory of the recorder — the recordings are written there and looked for there |
 | `recording.use_absolute_paths` | `true` = Asterisk gets the full path of the files, so it writes them into `recording.directory` |
 | `recording.asterisk_conf` | empty = the monitored directory of the PBX is not looked at; set a path to look there too |
@@ -509,6 +510,32 @@ If the described channel of such a call is the trunk leg itself
 `direction` column of that row, or use the `dial` rule
 (`detection.direction_rule: dial`), which decides from the role the channel
 had in the `Dial` event: source → `OUT`, destination → `IN`.
+
+#### A call to one of your own lines
+
+The office forwards the calls of an employee to his cellphone. The PBX dials
+the mobile from the channel of the extension, with the caller id of the office
+(`7 (495) 589-27-09`) — the recorder sees an **outbound** call to a number that
+is eleven digits long. It is not a customer call: it is a call to one of **your
+own** lines.
+
+The numbers of your own lines are in the configuration:
+
+```yaml
+detection:
+  internal_numbers:
+    - "78126454050"                 # the mobile of a colleague
+    - "78126454060-78126454070"     # a range of numbers
+```
+
+A call to such a number is an **internal call**: it is not uploaded, and the
+row of the calls table gets the status `skipped` with the reason in the `error`
+column. The `direction_source` of the audit record is `ami:number:internal`.
+
+The check comes before every other rule: a call to one of your own lines is
+never a customer call, whatever the channel or the rule says. It also wins
+over `detection.upload_internal_calls`: that option is about the calls that
+stay **inside** the PBX, a call to the mobile of a colleague leaves it.
 
 ### Where the recordings are looked for
 
@@ -869,11 +896,12 @@ The table is optional: if it does not exist, the recorder logs a warning once
 and keeps working with the JSONL audit log only (`calls.enabled: false` turns
 it off).
 
-**Every detected customer call gets a row** — the row is written *before* the
+**Every detected call gets a row** — the row is written *before* the
 recording is looked for. A call whose files cannot be found therefore does not
 vanish: the row stays with the status `failed` and the `error` column says why.
-An **internal call** (an employee calling a colleague) is not a customer call:
-it is not written into this table at all, it is only in the audit log.
+An **internal call** (an employee calling a colleague, or a call to one of your
+own lines) is not a customer call: it is not uploaded, but it is **tracked** —
+the row gets the status `skipped` and the `error` column says why.
 
 **The row does not depend on the order of the teardown.** Asterisk tears a
 call down in two different ways, and the recorder writes the row in both:

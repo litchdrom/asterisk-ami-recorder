@@ -31,7 +31,7 @@ from typing import Dict, List, Optional, Set, Tuple
 from panoramisk import Manager
 
 from . import audio
-from .calls import STATUS_PENDING, CallStore
+from .calls import STATUS_PENDING, STATUS_SKIPPED, CallStore
 from .config import AppConfig, resolve_timezone, to_local
 from .detection import (
     DetectionTable,
@@ -1554,11 +1554,18 @@ class RecorderService:
                     "%s is skipped: %s", session.channel, session.skip_reason
                 )
                 leg.errors.append(session.skip_reason)
-                # An internal call is not a customer call: it does not
-                # belong into the calls table.  The audit log keeps it.
+                # The call is tracked: the row of the calls table says why
+                # it was not uploaded.  An internal call is not a customer
+                # call: it does not belong into the diary of MANGO.
+                call_id = await self._store_call(
+                    session, meta, json_body, "", leg, status=STATUS_SKIPPED
+                )
+                await asyncio.to_thread(
+                    self.store.mark_skipped, call_id, session.skip_reason
+                )
                 self.log.info(
-                    "%s is an internal call - it is not written into the calls "
-                    "table and not uploaded",
+                    "%s is an internal call - it is not uploaded, but it is "
+                    "tracked in the calls table",
                     session.channel,
                 )
                 return
@@ -2402,8 +2409,46 @@ class RecorderService:
             return "IN", "ami:linkedid:network"
         return "OUT", "ami:linkedid:extension"
 
+    def _internal_number(self, session: CallSession) -> Optional[Tuple[str, str]]:
+        """The call goes to one of our own lines.
+
+        The office forwards the calls of an employee to his cellphone: the
+        number that is dialled is one of ours.  The call is internal - it
+        does not belong into the diary of the customer calls - but it is
+        tracked in the calls table.
+
+        The numbers are in ``detection.internal_numbers``.
+        """
+
+        numbers = self.cfg.detection.internal_numbers
+        if not numbers:
+            return None
+        dialled = self._dialled_number(session)
+        if not dialled:
+            return None
+        ranges = parse_number_ranges(numbers)
+        if not number_in_ranges(dialled, ranges):
+            return None
+        session.skip = True
+        session.skip_reason = (
+            f"internal call: the dialled number {dialled} is one of our own lines"
+        )
+        self.log.info(
+            "%s calls %s: that number is one of our own lines, the call is "
+            "internal and it is not uploaded",
+            session.channel,
+            dialled,
+        )
+        return "OUT", "ami:number:internal"
+
     def _resolve_direction(self, session: CallSession) -> Tuple[str, str]:
         """Return (direction, source) for the call."""
+
+        # A call to one of our own lines is an internal call: it is never a
+        # customer call, whatever the channel or the rule says.
+        internal = self._internal_number(session)
+        if internal:
+            return internal
 
         row_direction = getattr(session.row, "direction", None)
         if row_direction:

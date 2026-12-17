@@ -1335,6 +1335,9 @@ def test_internal_call_is_skipped() -> None:
         def finish(self, *args, **kwargs):
             pass
 
+        def mark_skipped(self, *args, **kwargs):
+            pass
+
         def pending(self, limit=20):
             return []
 
@@ -1421,7 +1424,9 @@ def test_internal_call_is_skipped() -> None:
                 await asyncio.gather(*list(service._tasks), return_exceptions=True)
 
             # nothing was uploaded, the recording files are gone
-            assert store.rows == [], store.rows
+            # the call is tracked: the row says that it was skipped
+            assert len(store.rows) == 1, store.rows
+            assert store.rows[0][2] == "skipped", store.rows
             assert not (directory / rx_name).exists()
             assert not (directory / tx_name).exists()
 
@@ -1434,6 +1439,99 @@ def test_internal_call_is_skipped() -> None:
 
     asyncio.run(scenario())
     print("ok  internal call is skipped")
+
+
+def test_a_call_to_one_of_our_own_lines_is_internal() -> None:
+    """A call to one of our own numbers is an internal call.
+
+    The office forwards the calls of an employee to his cellphone: the
+    number that is dialled is one of ours (``detection.internal_numbers``).
+    The call is not a customer call - it is not uploaded - but it is
+    tracked in the calls table.
+    """
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            cfg = _config(directory)
+            cfg.detection.internal_numbers = ("78126454050",)
+            cfg.detection.extension_number_ranges = ("101-599",)
+            cfg.detection.peer_number_ranges = ("00401-00999",)
+
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [
+                DetectionRow(channel="00607", crmid=406797983, extension="307"),
+            ]
+            store = RowStore()
+            service.store = store
+
+            uploads = []
+
+            def fake_upload(path, meta=None, payload=None, json_body=None):
+                uploads.append(Path(path).name)
+                return UploadResult(ok=True, result_code=1000, request_id=1)
+
+            service.mango.upload = fake_upload  # type: ignore[assignment]
+
+            async def event(**fields) -> None:
+                await service.on_event(
+                    service.manager,
+                    Message({"Event": fields.pop("event"), **fields}),
+                )
+                if service._tasks:
+                    await asyncio.gather(
+                        *list(service._tasks), return_exceptions=True
+                    )
+
+            # the peer 00607 (the employee 307) calls the mobile of a
+            # colleague: the office forwards the call to it
+            await event(
+                event="Newchannel",
+                Channel="SIP/00607-00008040",
+                CallerIDNum="74955892709",
+                Uniqueid="1797510673.61793",
+                Linkedid="1797510673.61793",
+            )
+            await event(
+                event="Newstate", Channel="SIP/00607-00008040", ChannelState="4"
+            )
+            await event(
+                event="Newchannel",
+                Channel="SIP/sev_porno-00008048",
+                CallerIDNum="74955892709",
+                Uniqueid="1797510673.61794",
+                Linkedid="1797510673.61793",
+            )
+            await event(
+                event="DialBegin",
+                Channel="SIP/00607-00008040",
+                DestChannel="SIP/sev_porno-00008048",
+                CallerIDNum="74955892709",
+                DestCallerIDNum="78126454050",
+                DialString="sev_porno/78126454050",
+            )
+            await event(
+                event="Hangup", Channel="SIP/00607-00008040", Cause="16"
+            )
+
+            # the call was not uploaded
+            assert uploads == [], uploads
+            # it is tracked in the calls table: the row says why
+            assert len(store.rows) == 1, store.rows
+            assert store.rows[0][2] == "skipped", store.rows
+            assert store.skipped, store.skipped
+            assert "78126454050" in store.skipped[0][1], store.skipped
+
+            audit = Path(cfg.audit_log).read_text(encoding="utf-8").strip()
+            record = json.loads(audit)
+            assert record["skipped"] is True, record
+            assert record["direction"] == "OUT", record
+            assert record["direction_source"] == "ami:number:internal", record
+            assert record["upload"]["ok"] is False, record
+
+    asyncio.run(scenario())
+    print("ok  a call to one of our own lines is internal")
 
 
 def test_an_internal_call_can_be_uploaded() -> None:
@@ -1885,6 +1983,9 @@ def test_transfer_makes_two_legs() -> None:
             return len(self.rows)
 
         def finish(self, *args, **kwargs):
+            pass
+
+        def mark_skipped(self, *args, **kwargs):
             pass
 
         def pending(self, limit=20):
@@ -3557,6 +3658,7 @@ class RowStore:
     def __init__(self) -> None:
         self.rows: List[tuple] = []
         self.finished: List[tuple] = []
+        self.skipped: List[tuple] = []
 
     def create(self, session, meta, json_body, wav_file, status="pending", leg=None):
         self.rows.append(
@@ -3566,6 +3668,9 @@ class RowStore:
 
     def finish(self, call_id, result=None, error=""):
         self.finished.append((call_id, error))
+
+    def mark_skipped(self, call_id, reason):
+        self.skipped.append((call_id, reason))
 
 
 # The events of an outbound call: the extension 1010 calls the peer
@@ -3917,8 +4022,11 @@ def test_a_call_between_two_extensions_is_skipped() -> None:
             if service._tasks:
                 await asyncio.gather(*list(service._tasks), return_exceptions=True)
 
+            # nothing was uploaded, the call is tracked in the calls table
+            assert len(store.rows) == 1, store.rows
+            assert store.rows[0][2] == "skipped", store.rows
             # nothing was stored and nothing was uploaded
-            assert store.rows == [], store.rows
+            assert store.skipped, store.skipped
 
             audit = Path(cfg.audit_log).read_text(encoding="utf-8").strip()
             record = json.loads(audit)
@@ -3983,7 +4091,8 @@ def test_a_call_to_an_access_code_is_skipped() -> None:
             if service._tasks:
                 await asyncio.gather(*list(service._tasks), return_exceptions=True)
 
-            assert store.rows == [], store.rows
+            assert len(store.rows) == 1, store.rows
+            assert store.rows[0][2] == "skipped", store.rows
             audit = Path(cfg.audit_log).read_text(encoding="utf-8").strip()
             record = json.loads(audit)
             assert record["skipped"] is True, record
@@ -4202,7 +4311,8 @@ def test_the_peer_decision_uses_the_dialled_number() -> None:
 
             # the number that was dialled is 307, not the caller id of the
             # callee: the call is internal
-            assert store.rows == [], store.rows
+            assert len(store.rows) == 1, store.rows
+            assert store.rows[0][2] == "skipped", store.rows
             audit = Path(cfg.audit_log).read_text(encoding="utf-8").strip()
             record = json.loads(audit)
             assert record["skipped"] is True, record
@@ -4263,7 +4373,8 @@ def test_an_internal_call_to_a_channel_with_letters_is_skipped() -> None:
             if service._tasks:
                 await asyncio.gather(*list(service._tasks), return_exceptions=True)
 
-            assert store.rows == [], store.rows
+            assert len(store.rows) == 1, store.rows
+            assert store.rows[0][2] == "skipped", store.rows
             audit = Path(cfg.audit_log).read_text(encoding="utf-8").strip()
             record = json.loads(audit)
             assert record["skipped"] is True, record
@@ -4371,7 +4482,8 @@ def test_the_pure_channel_rule() -> None:
             ],
             dict(Event="Hangup", Channel="SIP/00607-00003371", Cause="16"),
         )
-        assert rows == [], rows
+        assert len(rows) == 1, rows
+        assert rows[0][2] == "skipped", rows
         assert record["skipped"] is True, record
         assert record["direction_source"] == "ami:channel:internal", record
 
@@ -4465,6 +4577,9 @@ def test_the_linkedid_rule() -> None:
                 if audit.exists():
                     record = json.loads(audit.read_text(encoding="utf-8").strip())
                 assert len(store.rows) == expect_rows, (store.rows, record)
+                if expect_skipped and store.rows:
+                    # the call is tracked, but it was not uploaded
+                    assert store.rows[0][2] == "skipped", store.rows
                 if record:
                     assert record["direction"] == expect_direction, record
                     assert record["skipped"] is expect_skipped, record
@@ -4509,7 +4624,8 @@ def test_the_linkedid_rule() -> None:
                      CallerIDNum="74955892709", Uniqueid="1796821039.24874",
                      Linkedid="1796821039.24873"),
             ],
-            "SIP/00607-00003371", 0, "IN", True,
+            # the call is not uploaded, but it is tracked in the calls table
+            "SIP/00607-00003371", 1, "IN", True,
         )
 
     asyncio.run(scenario())
@@ -5505,6 +5621,7 @@ def main() -> int:
     test_direction_by_numbering_plan()
     test_peer_decision_table()
     test_internal_call_is_skipped()
+    test_a_call_to_one_of_our_own_lines_is_internal()
     test_an_internal_call_can_be_uploaded()
     test_every_target_of_a_transfer_chain_is_recorded()
     test_transfer_makes_two_legs()
