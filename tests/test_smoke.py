@@ -1572,6 +1572,186 @@ def test_a_call_to_one_of_our_own_lines_is_internal() -> None:
     print("ok  a call to one of our own lines is internal")
 
 
+def test_the_numbers_of_our_own_lines_are_learned() -> None:
+    """The recorder learns the numbers of your lines from the calls it sees.
+
+    The office forwards the calls of an employee to his cellphone: the
+    number that is dialled is one of ours.  Those numbers change, they
+    cannot be written into the config file - the recorder remembers the
+    number every one of our channels presents.
+    """
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            cfg = _config(directory)
+            cfg.detection.extension_number_ranges = ("101-599",)
+            cfg.detection.peer_number_ranges = ("00401-00999",)
+
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [
+                DetectionRow(channel="00607", crmid=406797983, extension="307"),
+            ]
+            store = RowStore()
+            service.store = store
+
+            uploads = []
+
+            def fake_upload(path, meta=None, payload=None, json_body=None):
+                uploads.append(Path(path).name)
+                return UploadResult(ok=True, result_code=1000, request_id=1)
+
+            service.mango.upload = fake_upload  # type: ignore[assignment]
+
+            async def event(**fields) -> None:
+                await service.on_event(
+                    service.manager,
+                    Message({"Event": fields.pop("event"), **fields}),
+                )
+                if service._tasks:
+                    await asyncio.gather(
+                        *list(service._tasks), return_exceptions=True
+                    )
+
+            # the colleague 00993 (the access code of the extension 593)
+            # presents the number of his mobile
+            await event(
+                event="Newchannel",
+                Channel="SIP/00993-00003370",
+                CallerIDNum="78126454050",
+                Uniqueid="1796821039.24873",
+                Linkedid="1796821039.24873",
+            )
+            # the trunk presents the number of the caller - that is the
+            # number of the customer and not one of our lines
+            await event(
+                event="Newchannel",
+                Channel="SIP/sev_porno-00003380",
+                CallerIDNum="89110840162",
+                Uniqueid="1796821039.24880",
+                Linkedid="1796821039.24880",
+            )
+            assert "78126454050" in service._our_numbers, service._our_numbers
+            assert "89110840162" not in service._our_numbers, service._our_numbers
+
+            # the peer 00607 (the employee 307) calls the mobile of the
+            # colleague: the office forwards the call to it
+            await event(
+                event="Newchannel",
+                Channel="SIP/00607-00008040",
+                CallerIDNum="74955892709",
+                Uniqueid="1797510673.61793",
+                Linkedid="1797510673.61793",
+            )
+            await event(
+                event="Newstate", Channel="SIP/00607-00008040", ChannelState="4"
+            )
+            await event(
+                event="Newchannel",
+                Channel="SIP/sev_porno-00008048",
+                CallerIDNum="74955892709",
+                Uniqueid="1797510673.61794",
+                Linkedid="1797510673.61793",
+            )
+            await event(
+                event="DialBegin",
+                Channel="SIP/00607-00008040",
+                DestChannel="SIP/sev_porno-00008048",
+                CallerIDNum="74955892709",
+                DestCallerIDNum="78126454050",
+                DialString="sev_porno/78126454050",
+            )
+            await event(
+                event="Hangup", Channel="SIP/00607-00008040", Cause="16"
+            )
+
+            # the call was not uploaded, it is tracked in the calls table
+            assert uploads == [], uploads
+            assert len(store.rows) == 1, store.rows
+            assert store.rows[0][2] == "skipped", store.rows
+
+    asyncio.run(scenario())
+    print("ok  the numbers of our own lines are learned")
+
+
+def test_a_customer_that_calls_our_own_number_is_not_internal() -> None:
+    """A customer that calls one of our numbers calls a customer call.
+
+    The number is one of our own lines, but the call was placed by the
+    trunk: it is not an internal call and it is uploaded.
+    """
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            cfg = _config(directory)
+            cfg.detection.internal_numbers = ("78126454050",)
+            cfg.detection.extension_number_ranges = ("101-599",)
+            cfg.detection.peer_number_ranges = ("00401-00999",)
+
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [
+                DetectionRow(channel="00607", crmid=406797983, extension="307"),
+            ]
+            store = RowStore()
+            service.store = store
+
+            uploads = []
+
+            def fake_upload(path, meta=None, payload=None, json_body=None):
+                uploads.append(Path(path).name)
+                return UploadResult(ok=True, result_code=1000, request_id=1)
+
+            service.mango.upload = fake_upload  # type: ignore[assignment]
+
+            async def event(**fields) -> None:
+                await service.on_event(
+                    service.manager,
+                    Message({"Event": fields.pop("event"), **fields}),
+                )
+                if service._tasks:
+                    await asyncio.gather(
+                        *list(service._tasks), return_exceptions=True
+                    )
+
+            # the trunk calls our line: a customer calls the mobile of a
+            # colleague
+            await event(
+                event="Newchannel",
+                Channel="SIP/sev_porno-00008048",
+                CallerIDNum="89161153071",
+                Uniqueid="1797510673.61794",
+                Linkedid="1797510673.61794",
+            )
+            await event(
+                event="Newchannel",
+                Channel="SIP/00607-00008040",
+                CallerIDNum="78126454050",
+                Uniqueid="1797510673.61793",
+                Linkedid="1797510673.61794",
+            )
+            await event(
+                event="DialBegin",
+                Channel="SIP/sev_porno-00008048",
+                DestChannel="SIP/00607-00008040",
+                CallerIDNum="89161153071",
+                DestCallerIDNum="78126454050",
+                DialString="sev_porno/78126454050",
+            )
+            await event(
+                event="Hangup", Channel="SIP/00607-00008040", Cause="16"
+            )
+
+            # the call is a customer call: it is uploaded
+            assert len(store.rows) == 1, store.rows
+            assert store.rows[0][2] == "pending", store.rows
+
+    asyncio.run(scenario())
+    print("ok  a customer that calls our own number is not internal")
+
+
 def test_an_internal_call_can_be_uploaded() -> None:
     """A call between two of our own channels can be uploaded.
 
@@ -5660,6 +5840,8 @@ def main() -> int:
     test_peer_decision_table()
     test_internal_call_is_skipped()
     test_a_call_to_one_of_our_own_lines_is_internal()
+    test_the_numbers_of_our_own_lines_are_learned()
+    test_a_customer_that_calls_our_own_number_is_not_internal()
     test_an_internal_call_can_be_uploaded()
     test_every_target_of_a_transfer_chain_is_recorded()
     test_transfer_makes_two_legs()

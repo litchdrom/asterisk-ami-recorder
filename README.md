@@ -180,7 +180,7 @@ chmod 750 /var/spool/asterisk/monitor
 | `detection.peer_outbound_digit_lengths` | the length of the dialled number that means "the call went out" |
 | `detection.peer_internal_digit_lengths` | the length of the dialled number that means "an internal call" |
 | `detection.upload_internal_calls` | `true` = a call that stays inside the PBX is recorded and uploaded like every other call |
-| `detection.internal_numbers` | the numbers of **your own lines** (the mobiles the office forwards the calls of an employee to): a call to one of them is an internal call — not uploaded, but tracked |
+| `detection.internal_numbers` | the numbers of **your own lines** that the recorder has not seen yet (the mobiles the office forwards the calls of an employee to): a call to one of them is an internal call — not uploaded, but tracked |
 | `recording.directory` | the directory of the recorder — the recordings are written there and looked for there |
 | `recording.use_absolute_paths` | `true` = Asterisk gets the full path of the files, so it writes them into `recording.directory` |
 | `recording.asterisk_conf` | empty = the monitored directory of the PBX is not looked at; set a path to look there too |
@@ -527,7 +527,26 @@ the mobile from the channel of the extension, with the caller id of the office
 is eleven digits long. It is not a customer call: it is a call to one of **your
 own** lines.
 
-The numbers of your own lines are in the configuration:
+**The recorder learns your numbers.** Every one of your channels presents the
+number of its line — the mobile of a colleague, the number of the office. The
+recorder remembers those numbers and treats a call to them as an internal call.
+The numbers change, so they cannot be written into the config file:
+
+```
+INFO the number 78126454050 is one of our own lines (the channel SIP/00993-00003370 presents it)
+```
+
+A call that **one of your own channels placed** to such a number is an
+**internal call**: it is not uploaded, and the row of the calls table gets the
+status `skipped` with the reason in the `error` column. The `direction_source`
+of the audit record is `ami:number:internal`.
+
+A **customer** that calls one of your numbers places the call from the trunk:
+that call is a customer call and it is uploaded. The recorder knows who
+dialled it — the `Dial` event says.
+
+The numbers can also be written in the config file, for the lines the recorder
+has not seen yet:
 
 ```yaml
 detection:
@@ -535,10 +554,6 @@ detection:
     - "78126454050"                 # the mobile of a colleague
     - "78126454060-78126454070"     # a range of numbers
 ```
-
-A call to such a number is an **internal call**: it is not uploaded, and the
-row of the calls table gets the status `skipped` with the reason in the `error`
-column. The `direction_source` of the audit record is `ami:number:internal`.
 
 The check comes before every other rule: a call to one of your own lines is
 never a customer call, whatever the channel or the rule says. It also wins

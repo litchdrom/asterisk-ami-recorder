@@ -402,6 +402,11 @@ class RecorderService:
         # The calls that are being uploaded right now: the retry loop must
         # not pick them up, the call would be uploaded twice.
         self._in_flight: Set[int] = set()
+        # The numbers of our own lines: the recorder learns them from the
+        # calls it sees (the number an employee presents).  The office
+        # forwards the calls of an employee to his cellphone - the number
+        # that is dialled is one of ours and the call is internal.
+        self._our_numbers: Set[str] = set()
         self._tasks: set = set()
 
     # ------------------------------------------------------------- lifecycle
@@ -555,6 +560,64 @@ class RecorderService:
             value = _clean(_header(message, header))
             if value:
                 info[key] = value
+        if "our_line" not in info:
+            # the verdict is asked for every event of every channel: it is
+            # kept with the channel
+            info["our_line"] = self._is_our_line(channel)
+        self._learn_our_number(channel, info.get("caller_id", ""))
+
+    def _learn_our_number(self, channel: str, caller_id: str) -> None:
+        """Remember the number one of our own lines presents.
+
+        The office forwards the calls of an employee to his cellphone: the
+        number that is dialled is one of ours.  Those numbers are not
+        written in the config file - the recorder learns them from the
+        calls it sees.
+
+        A trunk is not one of our lines: it presents the number of the
+        caller, and that is the number of the customer.
+        """
+
+        if not caller_id or not caller_id.isdigit():
+            return
+        if caller_id in self._our_numbers:
+            return
+        info = self.channel_info.get(channel) or {}
+        if not info.get("our_line"):
+            return
+        self._our_numbers.add(caller_id)
+        self.log.info(
+            "the number %s is one of our own lines (the channel %s presents it)",
+            caller_id,
+            channel,
+        )
+
+    def _is_our_line(self, channel: str) -> bool:
+        """The channel belongs to one of the lines of the PBX.
+
+        A trunk does not: it carries the calls of the network and presents
+        the number of the caller - the number of the customer, not one of
+        ours.
+        """
+
+        if not channel:
+            return False
+        info = self.channel_info.get(channel)
+        if info is not None and "our_line" in info:
+            return bool(info["our_line"])
+        if self._looks_like_network(channel) is True:
+            return False
+        row = self.table.match(channel)
+        if row is not None:
+            # a row of the detection table: with an extension it is one of
+            # our lines, without one it is a trunk
+            return bool(getattr(row, "extension", ""))
+        number = channel_number(channel)
+        if not number:
+            return False
+        ranges = parse_number_ranges(self.cfg.detection.extension_number_ranges)
+        ranges += parse_number_ranges(self.cfg.detection.peer_number_ranges)
+        return number_in_ranges(number, ranges)
 
     def _remember_call_leg(self, channel: str, linkedid: str) -> None:
         """The channels of a call, in the order in which they appeared.
@@ -2417,17 +2480,25 @@ class RecorderService:
         does not belong into the diary of the customer calls - but it is
         tracked in the calls table.
 
-        The numbers are in ``detection.internal_numbers``.
+        The numbers are learned from the calls the recorder sees (the
+        number an employee presents) and may be written in the config file
+        (``detection.internal_numbers``).
+
+        **Only a call that one of our own channels placed is internal**: a
+        customer that calls one of our numbers calls from the trunk, and
+        that call is a customer call.
         """
 
-        numbers = self.cfg.detection.internal_numbers
-        if not numbers:
+        ranges = parse_number_ranges(self.cfg.detection.internal_numbers)
+        if not ranges and not self._our_numbers:
             return None
         dialled = self._dialled_number(session)
         if not dialled:
             return None
-        ranges = parse_number_ranges(numbers)
-        if not number_in_ranges(dialled, ranges):
+        if dialled not in self._our_numbers and not number_in_ranges(dialled, ranges):
+            return None
+        if not self._placed_by_us(session, dialled):
+            # somebody else dialled that number: a customer called us
             return None
         session.skip = True
         session.skip_reason = (
@@ -2440,6 +2511,25 @@ class RecorderService:
             dialled,
         )
         return "OUT", "ami:number:internal"
+
+    def _placed_by_us(self, session: CallSession, dialled: str) -> bool:
+        """True when one of our own lines placed the call to that number.
+
+        The Dial event says who dialled it: one of our lines means the
+        office placed the call (a forward), the trunk means a customer
+        called us.
+        """
+
+        for source, _destination, _caller, connected, _dialstring in reversed(
+            self.dial_edges
+        ):
+            if connected != dialled:
+                continue
+            return self._is_our_line(source) and self._leg(
+                source
+            ) == self._leg(session.channel)
+        # no Dial event: the role of the channel in the call decides
+        return self._is_our_line(session.channel) and session.dial_direction == "OUT"
 
     def _resolve_direction(self, session: CallSession) -> Tuple[str, str]:
         """Return (direction, source) for the call."""
