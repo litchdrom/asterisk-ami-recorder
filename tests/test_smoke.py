@@ -58,6 +58,10 @@ class FakeManager:
 
     def __init__(self) -> None:
         self.actions = []
+        # The queries of the PBX are not recorder actions: they are kept
+        # apart, so that they do not disturb the order of the actions of
+        # the recorder.
+        self.queries = []
 
     def register_event(self, *args, **kwargs):
         return None
@@ -69,18 +73,9 @@ class FakeManager:
         return None
 
     async def send_action(self, action, as_list=None):
-        self.actions.append(dict(action))
-        if action.get("Action") == "MixMonitor":
-            # Asterisk answers with the id of the recorder when the "i"
-            # option is used
-            return Message(
-                {
-                    "Response": "Success",
-                    "Message": "Started monitoring",
-                    "MixMonitorID": "0x55f1a2b3c4d5",
-                }
-            )
         if action.get("Action") == "CoreShowChannels":
+            # the query of the PBX is not a recorder action
+            self.queries.append(dict(action))
             messages = [
                 Message(
                     {
@@ -114,6 +109,17 @@ class FakeManager:
                 Message({"Event": "CoreShowChannelsComplete"}),
             ]
             return messages if as_list else messages[0]
+        self.actions.append(dict(action))
+        if action.get("Action") == "MixMonitor":
+            # Asterisk answers with the id of the recorder when the "i"
+            # option is used
+            return Message(
+                {
+                    "Response": "Success",
+                    "Message": "Started monitoring",
+                    "MixMonitorID": "0x55f1a2b3c4d5",
+                }
+            )
         return Message({"Response": "Success", "Message": "Started"})
 
 
@@ -150,7 +156,7 @@ def test_the_pbx_snapshot_groups_the_channels_of_a_call() -> None:
                 == "SIP/sev_porno-00008048"
             )
             # the action went to Asterisk
-            assert service.manager.actions[-1]["Action"] == "CoreShowChannels"
+            assert service.manager.queries[-1]["Action"] == "CoreShowChannels"
 
             # the linkedid is the uniqueid of the oldest channel: that is
             # the leg the call came from
@@ -163,6 +169,85 @@ def test_the_pbx_snapshot_groups_the_channels_of_a_call() -> None:
 
     asyncio.run(scenario())
     print("ok  the pbx snapshot groups the channels of a call")
+
+
+def test_the_pbx_is_asked_on_demand_and_never_polled() -> None:
+    """The channels of the PBX are asked for when they are needed.
+
+    The recorder asks Asterisk for the channels of the PBX when a
+    monitored channel enters a bridge - that is the moment it needs to
+    know who the other end of the call is.  The PBX is not polled.
+    """
+
+    async def scenario() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _config(Path(tmp))
+            service = RecorderService(cfg, LOG)
+            service.manager = FakeManager()
+            service.table.rows = [
+                DetectionRow(channel="SIP/00687-0000809f", crmid=406797983)
+            ]
+
+            async def event(**headers):
+                await service.on_event(service.manager, Message(headers))
+
+            await event(
+                Event="Newchannel",
+                Channel="SIP/00687-0000809f",
+                CallerIDNum="84992363467",
+                ConnectedLineNum="74955892709",
+                Context="karex_170",
+                Exten="387",
+                Uniqueid="1797511007.61938",
+                Linkedid="1797511007.61937",
+            )
+            await event(
+                Event="BridgeCreate",
+                BridgeUniqueid="bridge-1",
+                BridgeType="basic",
+            )
+            await event(
+                Event="BridgeEnter",
+                BridgeUniqueid="bridge-1",
+                Channel="SIP/00687-0000809f",
+            )
+            session = service.sessions["SIP/00687-0000809f"]
+            await asyncio.sleep(0)
+            await service._wait_for_the_picture(session)
+
+            # Asterisk was asked for the channels of the PBX
+            assert len(service.manager.queries) == 1, service.manager.queries
+
+            # the answer groups the channels of the call by their linkedid
+            picture = service.picture.get("1797511007.61937") or {}
+            assert set(picture) == {
+                "SIP/00687-0000809f",
+                "SIP/sev_porno-00008048",
+            }, picture
+            # the trunk is the oldest channel of the call: the leg it came
+            # from
+            assert (
+                service._origin_channel(
+                    "1797511007.61937", ["SIP/00687-0000809f"]
+                )
+                == "SIP/sev_porno-00008048"
+            )
+
+            # the same bridge is not asked for twice
+            await event(
+                Event="BridgeEnter",
+                BridgeUniqueid="bridge-1",
+                Channel="SIP/00687-0000809f",
+            )
+            await asyncio.sleep(0)
+            await service._wait_for_the_picture(session)
+            assert len(service.manager.queries) == 1, service.manager.queries
+
+            # the PBX is not polled
+            assert not hasattr(service, "_snapshot_loop")
+
+    asyncio.run(scenario())
+    print("ok  the pbx is asked on demand and never polled")
 
 
 def test_raw_to_wav() -> None:
@@ -5912,6 +5997,7 @@ def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     test_raw_to_wav()
     test_the_pbx_snapshot_groups_the_channels_of_a_call()
+    test_the_pbx_is_asked_on_demand_and_never_polled()
     test_merge_stereo()
     test_channel_matching()
     test_payload()

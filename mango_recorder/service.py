@@ -354,6 +354,9 @@ class CallSession:
     # transfer starts a new leg.
     leg: int = 1
     bridge_key: str = ""
+    # The bridge the picture of the call was already asked for: Asterisk
+    # is not asked twice for the same bridge.
+    asked_bridge: str = ""
     # The peer of the current leg: the channel the monitored channel is
     # bridged with.
     leg_peer: str = ""
@@ -409,8 +412,18 @@ class RecorderService:
         self._our_numbers: Set[str] = set()
         # What Asterisk says about the channels of the PBX: the exten,
         # the context, the bridge and the linkedid of every channel.  It
-        # is refreshed every `detection.snapshot_interval` seconds.
+        # is not polled: the recorder asks for it when a monitored channel
+        # enters a bridge.
         self.channels: Dict[str, Dict[str, str]] = {}
+        # The picture of the calls: the linkedid of a call groups its
+        # channels, and every channel carries its exten, its context, its
+        # bridge, its uniqueid and the number it presents.  The picture of
+        # a finished call is kept: it is the one the call is decided with.
+        self.picture: Dict[str, Dict[str, Dict[str, str]]] = {}
+        # The query that is on its way to Asterisk, and the flag that says
+        # that a new one is needed as soon as it is answered.
+        self._pbx_query: Optional[asyncio.Task] = None
+        self._pbx_again = False
         self._tasks: set = set()
 
     # ------------------------------------------------------------- lifecycle
@@ -462,9 +475,14 @@ class RecorderService:
 
         worker = asyncio.ensure_future(self._maintenance_loop())
         retry_worker = asyncio.ensure_future(self._retry_loop())
-        snapshot_worker = None
         if int(self.cfg.detection.snapshot_interval) > 0:
-            snapshot_worker = asyncio.ensure_future(self._snapshot_loop())
+            # the option is not used any more: the recorder asks Asterisk
+            # for the channels of the PBX on demand.
+            self.log.warning(
+                "the option 'detection.snapshot_interval' is not used any "
+                "more: the recorder asks Asterisk for the channels of the "
+                "PBX when a monitored channel enters a bridge"
+            )
         try:
             while True:
                 await asyncio.sleep(3600)
@@ -473,8 +491,6 @@ class RecorderService:
         finally:
             worker.cancel()
             retry_worker.cancel()
-            if snapshot_worker is not None:
-                snapshot_worker.cancel()
             await self._drain()
             if self.manager is not None:
                 self.manager.close()
@@ -950,6 +966,11 @@ class RecorderService:
             # is left and the event does not name the other channel
             session.leg_peer = far
             await self._start_recording(session)
+            # Asterisk is asked about the channels of the PBX now: the
+            # picture of the call is needed when the leg is written.  The
+            # query runs in the background - the recorder must be attached
+            # to the channel without a delay.
+            self._ask_for_the_picture(session, key)
             return
 
         if state == "unlink":
@@ -1476,8 +1497,6 @@ class RecorderService:
                 session.leg,
                 ", ".join(session.files.values()),
             )
-            # what Asterisk says about the channel and the call it is in
-            self._log_call_picture(session)
             if not session.mixmonitor_id:
                 self.log.warning(
                     "Asterisk did not answer with the id of the recorder on %s "
@@ -1627,6 +1646,10 @@ class RecorderService:
         call_id: Optional[int] = None
         keep_wav = False
         try:
+            # The picture of the call is waited for: it says which channels
+            # the call has and which one it came from.
+            await self._wait_for_the_picture(session)
+            self._log_call_picture(session)
             # The direction is resolved first: an internal call is detected,
             # but it is never uploaded.
             try:
@@ -2436,17 +2459,14 @@ class RecorderService:
 
         The linkedid of a call is the uniqueid of its **oldest** channel:
         the channel whose uniqueid is the linkedid is the leg the call
-        came from.  Without the snapshot of the PBX the first channel of
+        came from.  Without the picture of the PBX the first channel of
         the events is the best guess - the events of two channels do not
         always arrive in the order the channels appeared.
         """
 
         if linkedid:
-            for channel, fields in self.channels.items():
-                if (
-                    fields.get("linkedid") == linkedid
-                    and fields.get("uniqueid") == linkedid
-                ):
+            for channel, fields in (self.picture.get(linkedid) or {}).items():
+                if fields.get("uniqueid") == linkedid:
                     return channel
         return ends[0] if ends else ""
 
@@ -3067,38 +3087,88 @@ class RecorderService:
             else:
                 self.log.error("retry failed for the call %s: %s", row.id, result.error)
 
-    async def _snapshot_loop(self) -> None:
-        """Ask Asterisk what the channels of the PBX look like.
+    def _ask_for_the_picture(self, session: CallSession, key: str) -> None:
+        """Ask Asterisk about the channels of the PBX - on demand.
 
-        The answer ("CoreShowChannel" events) says for every channel its
-        exten, its context, its bridge and its linkedid.  The linkedid
-        groups the channels into the calls and the bridge says who talks
-        to whom - the recorder knows more about a call than the events it
-        happens to see.
+        The recorder does not poll the PBX: it asks when a monitored
+        channel enters a bridge, because that is the moment it needs to
+        know who the other end of the call is.  The answer (the
+        "CoreShowChannel" events) says for every channel its exten, its
+        context, its bridge and its linkedid - the linkedid groups the
+        channels into the calls and the bridge says who talks to whom.
+
+        The query runs in the background: the recorder has to be attached
+        to the channel without a delay, and the answer is needed a moment
+        later, when the leg is written.
         """
 
-        interval = max(5, int(self.cfg.detection.snapshot_interval))
-        first = True
-        while True:
-            try:
-                # the first snapshot comes a moment after the start: the
-                # manager needs a second to log in
-                await asyncio.sleep(5 if first else interval)
-                first = False
-                if self.manager is None:
-                    continue
-                messages = await self._send_action(
-                    {"Action": "CoreShowChannels", "ActionID": uuid.uuid4().hex},
-                    as_list=True,
-                )
-                self._read_snapshot(messages)
-            except asyncio.CancelledError:
-                return
-            except Exception:
-                self.log.exception("cannot read the channels of the PBX")
+        if session.asked_bridge == key:
+            # the picture of this bridge is already asked for
+            return
+        session.asked_bridge = key
+        task = self._pbx_query
+        if task is not None and not task.done():
+            # a query is on its way: the new one is sent as soon as the
+            # old one is answered
+            self._pbx_again = True
+            return
+        self._pbx_again = False
+        self._pbx_query = self._spawn(self._ask_the_pbx())
 
-    def _read_snapshot(self, messages) -> None:
-        """The channels of the PBX, as Asterisk sees them right now."""
+    async def _ask_the_pbx(self) -> None:
+        """Ask Asterisk what the channels of the PBX look like right now."""
+
+        try:
+            messages = await self._send_action(
+                {"Action": "CoreShowChannels", "ActionID": uuid.uuid4().hex},
+                as_list=True,
+            )
+        except asyncio.TimeoutError:
+            self.log.warning(
+                "Asterisk did not answer the query of the channels of the PBX "
+                "in time"
+            )
+            return
+        except Exception as exc:
+            self.log.warning("cannot ask Asterisk about the channels: %s", exc)
+            return
+
+        count = self._read_snapshot(messages)
+        self.log.debug("the PBX has %d channel(s)", count)
+        if self._pbx_again:
+            # a channel entered a bridge while the query was on its way:
+            # the answer of that bridge is asked for now
+            self._pbx_again = False
+            self._pbx_query = self._spawn(self._ask_the_pbx())
+
+    async def _wait_for_the_picture(self, session: CallSession) -> None:
+        """Wait for the answer about the channels of the PBX.
+
+        The query is sent when a monitored channel enters a bridge; the
+        answer is needed when the leg is written - that is where the
+        direction of the call and the group of its channels are decided.
+        """
+
+        task = self._pbx_query
+        if task is None or task.done():
+            return
+        timeout = max(1.0, float(self.cfg.ami.action_timeout))
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+        except asyncio.TimeoutError:
+            self.log.warning(
+                "the answer about the channels of the PBX did not come in %ds",
+                int(timeout),
+            )
+        except Exception:
+            self.log.exception("the query about the channels of the PBX failed")
+
+    def _read_snapshot(self, messages) -> int:
+        """The channels of the PBX, as Asterisk sees them right now.
+
+        An answer that is not complete is not used: a half written answer
+        is worse than the former one.
+        """
 
         channels: Dict[str, Dict[str, str]] = {}
         complete = False
@@ -3128,31 +3198,51 @@ class RecorderService:
         if not complete:
             # an incomplete answer: the old snapshot is better than a
             # half written one
-            return
+            return len(self.channels)
         self.channels = channels
-        self.log.debug("the PBX has %d channel(s)", len(channels))
+        # the calls of the answer: the linkedid groups the channels of a
+        # call together
+        picture: Dict[str, Dict[str, Dict[str, str]]] = {}
+        for channel, fields in channels.items():
+            linkedid = fields.get("linkedid") or ""
+            if not linkedid:
+                continue
+            picture.setdefault(linkedid, {})[channel] = fields
+        # A call that is not in the answer any more (it is over) keeps its
+        # picture: it is the one the call was decided with.
+        for linkedid, group in self.picture.items():
+            if linkedid not in picture:
+                picture[linkedid] = group
+        # the calls of yesterday are forgotten
+        if len(picture) > 512:
+            for key in list(picture)[:128]:
+                picture.pop(key, None)
+        self.picture = picture
+        return len(channels)
 
     def _call_channels(self, linkedid: str) -> List[str]:
         """All the channels of a call.
 
         The events show the channels the recorder happens to see, the
-        snapshot of the PBX shows all of them: the **linkedid** groups
+        answer of Asterisk shows all of them: the **linkedid** groups
         them into the calls.
         """
 
         channels = list(self.call_legs.get(linkedid) or [])
-        for channel, fields in self.channels.items():
-            if fields.get("linkedid") == linkedid and channel not in channels:
+        for channel in (self.picture.get(linkedid) or {}):
+            if channel not in channels:
                 channels.append(channel)
         return channels
 
-    def _bridge_partner(self, channel: str) -> str:
+    def _bridge_partner(self, channel: str, linkedid: str = "") -> str:
         """The other channel of the bridge the given channel is in."""
 
-        fields = self.channels.get(channel) or {}
+        group = self.picture.get(linkedid) if linkedid else None
+        fields = (group or {}).get(channel) or self.channels.get(channel) or {}
         bridge = fields.get("bridge") or ""
         if bridge:
-            for other, other_fields in self.channels.items():
+            peers = group if group is not None else self.channels
+            for other, other_fields in peers.items():
                 if other != channel and other_fields.get("bridge") == bridge:
                     return other
         return fields.get("bridged") or ""
@@ -3160,34 +3250,47 @@ class RecorderService:
     def _log_call_picture(self, session: CallSession) -> None:
         """What Asterisk says about the channels of the call.
 
-        The exten and the context of the channel, the other side of its
-        bridge and the channels of the call - the picture that tells a
+        Every channel of the call with its exten, its context, the number
+        it presents and the bridge it is in - the picture that tells a
         forwarded call from a customer call.
         """
 
         channel = session.channel
         fields = self.channels.get(channel) or {}
-        if not fields:
-            return
         linkedid = session.linkedid or fields.get("linkedid", "")
-        self.log.info(
-            "%s: exten=%s context=%s linkedid=%s bridge=%s",
-            channel,
-            fields.get("exten") or "?",
-            fields.get("context") or "?",
-            linkedid or "?",
-            fields.get("bridge") or "?",
-        )
-        partner = self._bridge_partner(channel)
-        if partner:
-            self.log.info("%s: the other side of the bridge is %s", channel, partner)
-        channels = self._call_channels(linkedid)
-        if channels:
+        group = self.picture.get(linkedid) or {}
+        if not group:
             self.log.info(
-                "%s: the call has %d channel(s): %s",
+                "the picture of the call %s (linkedid %s) is not known: "
+                "Asterisk was not asked about it",
                 channel,
-                len(channels),
-                ", ".join(channels),
+                linkedid or "?",
+            )
+            return
+        self.log.info(
+            "the picture of the call %s (linkedid %s): %d channel(s)",
+            channel,
+            linkedid or "?",
+            len(group),
+        )
+        for name, info in group.items():
+            self.log.info(
+                "  %s: uniqueid=%s exten=%s context=%s caller=%s connected=%s "
+                "bridge=%s app=%s state=%s",
+                name,
+                info.get("uniqueid") or "?",
+                info.get("exten") or "?",
+                info.get("context") or "?",
+                info.get("caller_id") or "-",
+                info.get("connected_line") or "-",
+                info.get("bridge") or "-",
+                info.get("application") or "-",
+                info.get("state") or "-",
+            )
+        partner = self._bridge_partner(channel, linkedid)
+        if partner:
+            self.log.info(
+                "  the other side of the bridge of %s is %s", channel, partner
             )
 
     async def _maintenance_loop(self) -> None:
@@ -3218,7 +3321,8 @@ class RecorderService:
             )
             self._spawn(self._finalize(session))
 
-    def _spawn(self, coro) -> None:
+    def _spawn(self, coro) -> asyncio.Task:
         task = asyncio.ensure_future(coro)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+        return task

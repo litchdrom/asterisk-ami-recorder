@@ -181,7 +181,7 @@ chmod 750 /var/spool/asterisk/monitor
 | `detection.peer_internal_digit_lengths` | the length of the dialled number that means "an internal call" |
 | `detection.upload_internal_calls` | `true` = a call that stays inside the PBX is recorded and uploaded like every other call |
 | `detection.internal_numbers` | the numbers of **your own lines** that the recorder has not seen yet (the mobiles the office forwards the calls of an employee to): a call to one of them is an internal call — not uploaded, but tracked |
-| `detection.snapshot_interval` | how often the recorder asks Asterisk for the channels of the PBX (`CoreShowChannels`): the exten, the context, the bridge and the linkedid of every channel — 0 = never ask |
+| `detection.snapshot_interval` | **not used any more** — the recorder asks Asterisk for the channels of the PBX (`CoreShowChannels`) when a monitored channel enters a bridge. The option is still accepted, so an old configuration file keeps working; a value that is not `0` is reported at the start |
 | `recording.directory` | the directory of the recorder — the recordings are written there and looked for there |
 | `recording.use_absolute_paths` | `true` = Asterisk gets the full path of the files, so it writes them into `recording.directory` |
 | `recording.asterisk_conf` | empty = the monitored directory of the PBX is not looked at; set a path to look there too |
@@ -563,9 +563,13 @@ stay **inside** the PBX, a call to the mobile of a colleague leaves it.
 
 #### The picture of a call: what Asterisk says about the channels
 
-The recorder asks Asterisk for the channels of the PBX every
-`detection.snapshot_interval` seconds (the `CoreShowChannels` action). The
-answer is one `CoreShowChannel` event per channel, and it says more than the
+The recorder asks Asterisk for the channels of the PBX **on demand** — the
+`CoreShowChannels` action — when a monitored channel enters a bridge. That is
+the moment the recorder needs to know who the other end of the call is. There
+is no polling: the PBX is not asked again and again, it is asked when the
+recorder has a question.
+
+The answer is one `CoreShowChannel` event per channel, and it says more than the
 events of a single channel do:
 
 | header | what it is |
@@ -576,13 +580,24 @@ events of a single channel do:
 | `Application`, `ApplicationData` | what the channel is doing (`Dial` and the number it dialled) |
 | `CallerIDNum`, `ConnectedLineNum` | the numbers the two ends see |
 
+The query runs in the background — the recorder is attached to the channel
+without a delay — and the answer is waited for when the leg is written, because
+that is where the direction of the call is decided.
+
 The recorder logs the picture of every call it records:
 
 ```
-INFO SIP/00687-0000809f: exten=387 context=karex_170 linkedid=1797511007.61937 bridge=bridge-1
-INFO SIP/00687-0000809f: the other side of the bridge is SIP/sev_porno-00008048
-INFO SIP/00687-0000809f: the call has 3 channel(s): SIP/sev_porno-00008048, Local/316@karex_main-00000487;2, SIP/00687-0000809f
+INFO the picture of the call SIP/00687-0000809f (linkedid 1797511007.61937): 3 channel(s)
+INFO   SIP/sev_porno-00008048: uniqueid=1797511007.61937 exten=1 context=sev_porno_in caller=84992363467 connected=74955892709 bridge=bridge-1 app=Dial state=6
+INFO   Local/316@karex_main-00000487;2: uniqueid=1797511007.61940 exten=316 context=karex_main caller=84992363467 connected=387 bridge=bridge-1 app=Dial state=6
+INFO   SIP/00687-0000809f: uniqueid=1797511007.61938 exten=387 context=karex_170 caller=84992363467 connected=74955892709 bridge=bridge-1 app=Dial state=6
+INFO   the other side of the bridge of SIP/00687-0000809f is SIP/sev_porno-00008048
 ```
+
+That is the calibration of the call: the trunk leg, the Local channels of the
+IVR and the extension of the employee, each with the number it presents. A
+forwarded call and a customer call look the same in the events of a single
+channel — here they do not.
 
 The **linkedid** is the key: it groups the channels of one call, also the
 ones the recorder never saw an event for (the trunk leg, the Local channels
