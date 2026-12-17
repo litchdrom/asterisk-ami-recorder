@@ -440,6 +440,11 @@ def main(argv=None) -> int:
 
     log = setup_logging(cfg)
 
+    # An option that is written twice in the config file: the last value is
+    # used, the first line is dead.
+    for message in getattr(cfg, "warnings", []):
+        log.warning("%s", message)
+
     if args.env_file and not cfg.env_file:
         log.warning("the environment file %s does not exist", args.env_file)
     elif cfg.env_file:

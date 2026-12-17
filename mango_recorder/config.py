@@ -13,7 +13,7 @@ import re
 from dataclasses import dataclass, field, fields
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import yaml
 
@@ -175,6 +175,31 @@ def _section(cls, data: Optional[Dict[str, Any]]):
             f"unknown option(s) for {cls.__name__}: {', '.join(sorted(unknown))}"
         )
     return cls(**payload)
+
+
+def _read_yaml(path: Path) -> Tuple[Any, List[str]]:
+    """Read a YAML file and report the keys that are written twice.
+
+    YAML takes the **last** value of a key that is written twice and says
+    nothing about it.  A config that sets ``direction_rule`` twice is a
+    mistake - the first line is dead and the reader does not know it.
+    """
+
+    duplicates: List[str] = []
+
+    class Loader(yaml.SafeLoader):
+        def construct_mapping(self, node, deep=False):
+            self.flatten_mapping(node)
+            mapping = {}
+            for key_node, value_node in node.value:
+                key = self.construct_object(key_node, deep=deep)
+                if key in mapping:
+                    duplicates.append(str(key))
+                mapping[key] = self.construct_object(value_node, deep=deep)
+            return mapping
+
+    raw = yaml.load(path.read_text(encoding="utf-8"), Loader=Loader) or {}
+    return raw, duplicates
 
 
 @dataclass
@@ -446,7 +471,7 @@ class AppConfig:
         cfg_path = Path(path)
         if not cfg_path.is_file():
             raise ConfigError(f"config file not found: {cfg_path}")
-        raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        raw, duplicates = _read_yaml(cfg_path)
         if not isinstance(raw, dict):
             raise ConfigError("config root must be a mapping")
 
@@ -485,6 +510,13 @@ class AppConfig:
             env_file=str(env_path) if env_path else "",
         )
         cfg.validate()
+        # An option that is written twice: the last value is used, the first
+        # line is dead.  The recorder says so instead of silently ignoring it.
+        cfg.warnings = [
+            f"the option {name!r} is set twice in the config file - the last "
+            "value is used, the first one is dead"
+            for name in duplicates
+        ]
         return cfg
 
     def validate(self) -> None:
@@ -561,7 +593,7 @@ def mango_config_from_file(
     cfg_path = Path(path)
     if not cfg_path.is_file():
         raise ConfigError(f"config file not found: {cfg_path}")
-    raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+    raw, _duplicates = _read_yaml(cfg_path)
     if not isinstance(raw, dict):
         raise ConfigError("config root must be a mapping")
 

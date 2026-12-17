@@ -200,6 +200,14 @@ chmod 750 /var/spool/asterisk/monitor
 | `mango.diarization` | `false` for a stereo file, `true` for a single channel file |
 | `timezone` | the timezone of the timestamps — empty = the local time of the server |
 
+**An option that is written twice is reported.** YAML takes the last value of
+a key that appears twice and says nothing about it — the first line is dead
+and nobody notices. The recorder writes a warning at the start:
+
+```
+WARNING the option 'direction_rule' is set twice in the config file - the last value is used, the first one is dead
+```
+
 ### The detection table
 
 `asterisk`.`detectionm` says which channels are recorded and who they belong

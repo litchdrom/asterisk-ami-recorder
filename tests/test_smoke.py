@@ -992,6 +992,44 @@ def test_config_reads_the_env_file() -> None:
     print("ok  config reads the env file")
 
 
+def test_an_option_that_is_set_twice_is_reported() -> None:
+    """A key that is written twice: the last value wins, and it is said.
+
+    YAML takes the last value of a key that is written twice and says
+    nothing about it.  A config that sets ``direction_rule`` twice is a
+    mistake - the first line is dead and the reader does not know it.
+    """
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        (tmp_path / "config.yaml").write_text(
+            "\n".join(
+                [
+                    "mysql:",
+                    "  user: test",
+                    "  password: test",
+                    "detection:",
+                    "  direction_rule: origin",
+                    "  direction_rule: linkedid",
+                    "mango:",
+                    "  api_key: key",
+                    "  api_salt: salt",
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        cfg = AppConfig.from_yaml(tmp_path / "config.yaml")
+        # the last value is the one that counts
+        assert cfg.detection.direction_rule == "linkedid", (
+            cfg.detection.direction_rule
+        )
+        # and the recorder says that the first line is dead
+        assert cfg.warnings, cfg.warnings
+        assert "direction_rule" in cfg.warnings[0], cfg.warnings
+    print("ok  an option that is set twice is reported")
+
+
 def test_trunk_recognised_by_context() -> None:
     """A trunk named after the number it dialled (SIP/00607) is a trunk."""
 
@@ -5635,6 +5673,7 @@ def main() -> int:
     test_env_parsing()
     test_env_file_does_not_override()
     test_config_reads_the_env_file()
+    test_an_option_that_is_set_twice_is_reported()
     test_extension_column()
     test_detection_table_extension_column()
     test_direction_from_the_table()
